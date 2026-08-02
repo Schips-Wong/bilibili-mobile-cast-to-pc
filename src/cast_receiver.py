@@ -1,0 +1,1145 @@
+#!/usr/bin/env python3
+"""
+BiliCast Receiver — B站 NVA 投屏接收器
+模拟云视听小电视，接收 iPad B站 App 投屏指令，提取 aid/cid 后全画质播放。
+
+架构: SSDP (UDP多播) + DLNA HTTP + NVA TCP 长连接
+"""
+import os, re, sys, json, time, struct, socket, logging, threading, subprocess, urllib.parse, urllib.request, email.utils, signal
+from http.server import HTTPServer, BaseHTTPRequestHandler
+from socketserver import ThreadingMixIn
+from xml.etree import ElementTree as ET
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+logging.basicConfig(level=logging.INFO, format='[%(levelname)s] %(message)s')
+logger = logging.getLogger("BiliCast")
+
+# ─── 配置 ──────────────────────────────────────
+LISTEN_HOST, LISTEN_PORT = "0.0.0.0", 1068
+SSDP_PORT, SSDP_MULTICAST = 1900, "239.255.255.250"
+UUID = "bilicast-sniffer-v2"
+FRIENDLY_NAME = "我的小电视"
+APP_KEY, APP_SEC = '4ebafd7c4951b366', '8cb98205e9b2ad3669aad0fce12a4c13'
+
+# ─── NVA 协议常量（参考 Macast nirvana 实现）──────────────────
+# 帧头: 1字节标记 + 1字节类型 + 4字节counter(大端)
+NVA_SEND_CMD = 0xE0   # 命令帧: 0xe0 + all_l(2=无参/3=带参) + counter + 1,7,"Command",cmd名[,len,json]
+NVA_RET_CMD = 0xC0    # 响应帧: 0xc0 + all_l(0=空/1=带数据) + counter [,len,json]
+NVA_PING = 0xE4       # 心跳帧: 0xe4 + 0 + counter (6字节)
+NVA_COMMAND = b'Command'  # 命令帧内嵌的 7 字节常量
+MPV_SOCK = '/tmp/bilicast-mpv.sock'  # mpv JSON-RPC IPC socket（iPad 端控制用）
+
+
+def mpv_control(*args) -> bool:
+    """向 mpv IPC 发送 JSON-RPC 命令（如 set pause / seek / quit），失败静默返回 False"""
+    try:
+        if not os.path.exists(MPV_SOCK):
+            logger.warning(f"mpv IPC socket 不存在: {MPV_SOCK}")
+            return False
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(1)
+        s.connect(MPV_SOCK)
+        s.sendall(json.dumps({"command": list(args)}).encode() + b'\n')
+        try:
+            resp = s.recv(4096).decode()
+            logger.info(f"mpv IPC: {' '.join(map(str, args))} -> {resp[:100]}")
+        except Exception:
+            pass
+        s.close()
+        return True
+    except Exception as e:
+        logger.error(f"mpv IPC 错误: {e}")
+        return False
+
+
+def build_nva_res(counter, data=None) -> bytes:
+    """构建响应帧 (0xc0)"""
+    if data is None:
+        return struct.pack('>cBI', bytes([NVA_RET_CMD]), 0, counter)
+    payload = json.dumps(data, separators=(',', ':')).encode()
+    return struct.pack(f'>cBII{len(payload)}s', bytes([NVA_RET_CMD]), 1, counter, len(payload), payload)
+
+
+def build_nva_ping(counter) -> bytes:
+    """构建心跳帧 (0xe4)"""
+    return struct.pack('>cBI', bytes([NVA_PING]), 0, counter)
+
+
+def build_nva_cmd(counter, cmd, data=None) -> bytes:
+    """构建服务端→客户端的命令帧 (0xe0)：如 OnProgress / OnPlayState 等状态推送"""
+    cmd = cmd.encode()
+    cmd_length = len(cmd)
+    if data is None:
+        return struct.pack(f'>cBI2B7sB{cmd_length}s', bytes([NVA_SEND_CMD]), 2, counter, 1, 7, NVA_COMMAND, cmd_length, cmd)
+    payload = json.dumps(data, separators=(',', ':')).encode()
+    return struct.pack(f'>cBI2B7sB{cmd_length}sI{len(payload)}s',
+                       bytes([NVA_SEND_CMD]), 3, counter, 1, 7, NVA_COMMAND, cmd_length, cmd, len(payload), payload)
+
+
+def send_nva_cmd(sock, counter, cmd, data=None):
+    """发送状态命令帧，失败静默"""
+    try:
+        sock.sendall(build_nva_cmd(counter, cmd, data))
+    except Exception:
+        pass
+
+
+# ─── 活跃 NVA 连接 + 状态上报 ──────────────────
+CURRENT_NVA = {'sock': None, 'counter': 0, 'lock': threading.Lock()}
+MPV_STATUS = {'pos': 0.0, 'duration': 0.0, 'paused': False, 'playing': False, 'last_play_state': None, 'last_pos': -1}
+
+
+def nva_broadcast(cmd, data=None):
+    """向当前活跃 NVA 连接推送状态命令（Macast 的 nva-broadcast 对应）"""
+    with CURRENT_NVA['lock']:
+        sock = CURRENT_NVA['sock']
+        if sock is None:
+            return
+        CURRENT_NVA['counter'] += 1
+        c = CURRENT_NVA['counter']
+    send_nva_cmd(sock, c, cmd, data)
+    logger.info(f"📤 NVA 推送: {cmd}")
+
+
+def mpv_get_prop(prop):
+    """从 mpv IPC 读属性；失败返回 None"""
+    try:
+        if not os.path.exists(MPV_SOCK):
+            return None
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(1)
+        s.connect(MPV_SOCK)
+        s.sendall(json.dumps({"command": ["get_property", prop]}).encode() + b'\n')
+        resp = s.recv(4096).decode()
+        s.close()
+        return json.loads(resp).get('data')
+    except Exception:
+        return None
+
+
+def _broadcast_play_start(aid, cid, epid=0):
+    """投屏开始推送（对齐 TV 端 onPlayerStateChanged 反编译序列）：
+    state==3(开始): OnPlayState(3) → OnEpisodeSwitch(qnDesc=真实画质列表)
+    state==4(播放): OnPlayState(4) → PLAY_SUCCESS(4) 由状态线程在检测到播放时发"""
+    MPV_STATUS['playing'] = False
+    MPV_STATUS['last_play_state'] = None
+    MPV_STATUS['last_pos'] = -1
+    qn = CURRENT_QN or {"curQn": 0, "userDesireQn": 0, "supportQnList": []}
+    nva_broadcast('OnPlayState', {'playState': 3})  # 3=开始/加载中
+    nva_broadcast('OnEpisodeSwitch', {
+        # TV 端 PlayItem 结构（APK 反编译）：aid/cid 为数值(long)，含 roomId
+        'playItem': {'aid': int(aid or 0), 'cid': int(cid or 0), 'contentType': 1,
+                     'epId': int(epid or 0), 'roomId': 0, 'seasonId': 0},
+        'qnDesc': qn, 'title': CURRENT_TITLE})
+
+
+def status_pusher_loop():
+    """状态上报线程：每秒从 mpv 采集播放状态，推送给 iPad（OnProgress / OnPlayState）"""
+    logger.info("状态上报线程已启动 (1s 周期)")
+    while True:
+        time.sleep(1)
+        pos = mpv_get_prop('time-pos')
+        duration = mpv_get_prop('duration')
+        paused = mpv_get_prop('pause')
+        if pos is None and duration is None and paused is None:
+            continue  # mpv 未运行
+        pos = float(pos) if pos is not None else 0.0
+        duration = float(duration) if duration else 0.0
+        paused = bool(paused)
+
+        # 播放状态变化 → OnPlayState (4=播放中 / 5=暂停 / 3=加载中)
+        play_state = 5 if paused else 4
+        if not MPV_STATUS['playing'] and pos > 0.05:
+            MPV_STATUS['playing'] = True
+            # Macast 顺序：先 OnPlayState(4) 播放中，再 PLAY_SUCCESS 播放成功
+            if MPV_STATUS['last_play_state'] != play_state:
+                MPV_STATUS['last_play_state'] = play_state
+                nva_broadcast('OnPlayState', {'playState': play_state})
+            # TV 端 PLAY_SUCCESS 带 PlayerStateInfo payload（APK 反编译确认）
+            nva_broadcast('PLAY_SUCCESS', {'playState': 4})
+            continue
+        if MPV_STATUS['last_play_state'] != play_state:
+            MPV_STATUS['last_play_state'] = play_state
+            nva_broadcast('OnPlayState', {'playState': play_state})
+
+        # 进度变化 → OnProgress（Macast 只在 duration>0 时发，否则 iPad 拒绝进度更新）
+        if duration <= 0:
+            continue
+        if abs(pos - MPV_STATUS['last_pos']) >= 1.0 or MPV_STATUS['last_pos'] < 0:
+            MPV_STATUS['last_pos'] = pos
+            nva_broadcast('OnProgress', {'duration': int(duration), 'position': int(pos)})
+
+        # 播放结束检测（mpv 退出后 pos 不可用，重置状态）
+        if pos == 0.0 and duration == 0.0 and MPV_STATUS['playing']:
+            MPV_STATUS['playing'] = False
+            MPV_STATUS['last_play_state'] = None
+            MPV_STATUS['last_pos'] = -1
+
+
+class NVAFrameParser:
+    """NVA 二进制帧解析器（支持粘包缓存），逻辑对齐 Macast nirvana.parse_request"""
+
+    def __init__(self, on_cmd, on_res):
+        self.cache = b''
+        self.on_cmd = on_cmd  # (method, counter, params)
+        self.on_res = on_res  # (counter, params)
+
+    def feed(self, data: bytes):
+        self.cache += data
+        index = 0
+        length = len(self.cache)
+        while index < length:
+            if length - index < 6:  # 最小整帧 6 字节
+                break
+            b = self.cache[index]
+            if b not in (NVA_SEND_CMD, NVA_RET_CMD):
+                # PING(0xe4) 等帧：凑齐 6 字节则整帧跳过，否则等待后续数据
+                if b == NVA_PING and length - index >= 6:
+                    index += 6
+                else:
+                    index += 1
+                continue
+            try:
+                marker, all_l, counter = struct.unpack('>cBI', self.cache[index:index + 6])
+                if marker == bytes([NVA_SEND_CMD]):
+                    if all_l == 0:
+                        # 客户端 ACK/心跳帧（0xe0 + 0 + counter）：整帧跳过，防止缓存污染
+                        index += 6
+                        continue
+                    assert all_l in (2, 3)
+                    if length - index - 6 < 10:
+                        break
+                    n, cmd_l, cmd_str, method_l = struct.unpack('>BB7sB', self.cache[index + 6:index + 16])
+                    assert n == 1 and cmd_l == 7 and cmd_str == NVA_COMMAND
+                    if all_l == 2:
+                        # 无参数命令
+                        if length - index - 16 < method_l:
+                            break
+                        method = self.cache[index + 16:index + 16 + method_l].decode()
+                        self.on_cmd(method, counter, None)
+                        index += 16 + method_l
+                    else:
+                        # 带参数命令
+                        if length - index - 16 < method_l + 4:
+                            break
+                        method = self.cache[index + 16:index + 16 + method_l].decode()
+                        param_l = struct.unpack('>I', self.cache[index + 16 + method_l:index + 16 + method_l + 4])[0]
+                        if length - index - 16 - method_l - 4 < param_l:
+                            break
+                        raw = self.cache[index + 16 + method_l + 4:index + 16 + method_l + 4 + param_l]
+                        try:
+                            params = json.loads(raw)
+                        except Exception:
+                            params = None
+                        self.on_cmd(method, counter, params)
+                        index += 16 + method_l + 4 + param_l
+                else:  # RET_CMD (0xc0)
+                    assert all_l in (0, 1)
+                    if all_l == 0:
+                        self.on_res(counter, None)
+                        index += 6
+                    else:
+                        if length - index - 6 < 4:
+                            break
+                        param_l = struct.unpack('>I', self.cache[index + 6:index + 10])[0]
+                        if length - index - 10 < param_l:
+                            break
+                        raw = self.cache[index + 10:index + 10 + param_l]
+                        try:
+                            params = json.loads(raw)
+                        except Exception:
+                            params = None
+                        self.on_res(counter, params)
+                        index += 10 + param_l
+            except Exception:
+                index += 1
+        self.cache = self.cache[index:]
+
+
+def send_nva_res(sock, counter, data=None):
+    """发送响应帧 (0xc0)"""
+    try:
+        sock.sendall(build_nva_res(counter, data))
+    except Exception:
+        pass
+
+
+def handle_nva_cmd(sock, method, counter, params):
+    """处理客户端命令并回响应帧"""
+    logger.info(f"NVA cmd: {method} params={json.dumps(params, ensure_ascii=False)[:200] if params else None}")
+
+    if method == 'Play' and params:
+        aid = params.get('aid', '')
+        cid = params.get('cid', '')
+        epid = params.get('epId', 0)
+        logger.info(f"✅ 收到投屏(Play): aid={aid}, cid={cid}, epId={epid}")
+        launch_biliplay(aid, cid, epid)
+        _broadcast_play_start(aid, cid, epid)
+    elif method == 'PlayUrl' and params:
+        # DLNA 降级路径的 NVA 版本：url 内嵌 nva_ext
+        url = params.get('url', '')
+        logger.info(f"  URL: {url[:200]}")
+        if 'nva_ext' in url:
+            parsed = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+            nva_ext = parsed.get('nva_ext', [''])[0]
+            info = json.loads(nva_ext).get('content', {})
+            aid, cid = info.get('aid', ''), info.get('cid', '')
+            logger.info(f"✅ 收到投屏(PlayUrl): aid={aid}, cid={cid}")
+            launch_biliplay(aid, cid)
+            _broadcast_play_start(aid, cid, 0)
+    elif method == 'GetVolume':
+        send_nva_res(sock, counter, {'volume': 50})
+        return
+    elif method == 'Pause':
+        mpv_control('set', 'pause', 'yes')
+    elif method == 'Resume':
+        mpv_control('set', 'pause', 'no')
+    elif method == 'Seek':
+        ts = (params or {}).get('seekTs', 0)
+        logger.info(f"  seekTs={ts}s")
+        mpv_control('seek', ts, 'absolute')
+    elif method == 'Stop':
+        mpv_control('quit')
+    # 其余命令（SetVolume/SwitchSpeed/SwitchQn...）先空响应确认
+    send_nva_res(sock, counter)
+
+
+def handle_nva_session(sock, addr):
+    """NVA TCP 长连接主循环：心跳线程 + 读帧解析"""
+    logger.info(f"NVA session start: {addr}")
+    sock.settimeout(None)
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except Exception:
+        pass
+
+    # 注册为当前活跃连接（状态上报的目标）
+    with CURRENT_NVA['lock']:
+        CURRENT_NVA['sock'] = sock
+        CURRENT_NVA['counter'] = 0
+
+    ping_running = [True]
+    ping_counter = [0]
+    ping_lock = threading.Lock()
+
+    def send_ping_loop():
+        """服务端主动心跳：每秒发一帧 0xe4 PING（客户端靠它判断连接存活）"""
+        while ping_running[0]:
+            time.sleep(1)
+            with ping_lock:
+                ping_counter[0] += 1
+                c = ping_counter[0]
+            try:
+                sock.sendall(build_nva_ping(c))
+            except Exception:
+                break
+
+    threading.Thread(target=send_ping_loop, daemon=True).start()
+
+    parser = NVAFrameParser(
+        on_cmd=lambda method, counter, params: handle_nva_cmd(sock, method, counter, params),
+        on_res=lambda counter, params: None,
+    )
+
+    try:
+        while True:
+            data = sock.recv(2048)
+            if not data:
+                break
+            parser.feed(data)
+    except Exception as e:
+        logger.error(f"NVA session error: {e}")
+    finally:
+        # 注销活跃连接
+        with CURRENT_NVA['lock']:
+            if CURRENT_NVA['sock'] is sock:
+                CURRENT_NVA['sock'] = None
+        ping_running[0] = False
+        try:
+            sock.close()
+        except Exception:
+            pass
+        logger.info(f"NVA session closed: {addr}")
+
+
+def _get_local_ip() -> str:
+    """探测本机局域网 IP"""
+    try:
+        # 连接一个外部地址来获取本机出口 IP
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.settimeout(2)
+            s.connect(('114.114.114.114', 53))
+            return s.getsockname()[0]
+    except Exception:
+        pass
+    # 备用方案：遍历网络接口
+    try:
+        for ip in socket.gethostbyname_ex(socket.gethostname())[2]:
+            if not ip.startswith('127.'):
+                return ip
+    except Exception:
+        pass
+    return '127.0.0.1'
+
+
+LOCAL_IP = _get_local_ip()
+
+logger.info(f"本机 IP: {LOCAL_IP}")
+
+# ─── 设备描述 ──────────────────────────────────
+with open(HERE / 'DESCRIPTION.xml', 'r', encoding='utf-8') as _f:
+    _template = _f.read()
+DESCRIPTION_XML = _template.format(FRIENDLY_NAME=FRIENDLY_NAME, UUID=UUID)
+
+# ─── SSDP ──────────────────────────────────────
+SSDP_DEVICE_TYPE = "urn:schemas-upnp-org:device:MediaRenderer:1"
+SSDP_SERVICE_TYPES = [
+    "urn:schemas-upnp-org:service:AVTransport:1",
+    "urn:schemas-upnp-org:service:RenderingControl:1",
+    "urn:schemas-upnp-org:service:ConnectionManager:1",
+    # 不再宣告 NirvanaControl：iPad 走标准 DLNA 通道（SetAVTransportURI + SOAP 轮询），
+    # 面板控制依赖 GetPositionInfo/GetTransportInfo（NVA 推送新版 iPad 不认）
+]
+# SSDP NOTIFY 宣告的 NT/USN 条目
+SSDP_NT_LIST = [
+    (f"uuid:{UUID}", f"uuid:{UUID}"),                    # 根设备
+    (SSDP_DEVICE_TYPE, f"uuid:{UUID}::{SSDP_DEVICE_TYPE}"),  # 设备类型
+] + [(st, f"uuid:{UUID}::{st}") for st in SSDP_SERVICE_TYPES]  # 各服务类型
+
+
+def _ssdp_date() -> str:
+    """RFC 1123 格式的日期头"""
+    return email.utils.formatdate(timeval=None, localtime=False, usegmt=True)
+
+
+def _create_ssdp_socket() -> socket.socket:
+    """创建绑定到组播组的 UDP socket"""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+    # 组播 TTL（至少 4，确保穿一层路由）
+    sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 4)
+    # 加入组播组，绑定到检测到的局域网接口
+    mreq = struct.pack("4s4s", socket.inet_aton(SSDP_MULTICAST), socket.inet_aton(LOCAL_IP))
+    sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+    sock.bind(('', SSDP_PORT))
+    return sock
+
+
+def ssdp_notify_loop():
+    """周期性发送 ssdp:alive 宣告 (每 30 秒)"""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+    sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 4)
+    logger.info(f"SSDP NOTIFY 广播已启动 (周期 30s, {len(SSDP_NT_LIST)} 条)")
+
+    while True:
+        for nt, usn in SSDP_NT_LIST:
+            msg = (
+                "NOTIFY * HTTP/1.1\r\n"
+                f"HOST: {SSDP_MULTICAST}:{SSDP_PORT}\r\n"
+                "CACHE-CONTROL: max-age=1800\r\n"
+                f"LOCATION: http://{LOCAL_IP}:{LISTEN_PORT}/description.xml\r\n"
+                f"NT: {nt}\r\n"
+                "NTS: ssdp:alive\r\n"
+                f"SERVER: Linux/5.4 UPnP/1.0 BiliCast/1.0\r\n"
+                f"USN: {usn}\r\n"
+                f"DATE: {_ssdp_date()}\r\n\r\n"
+            )
+            sock.sendto(msg.encode(), (SSDP_MULTICAST, SSDP_PORT))
+        time.sleep(30)
+
+
+def ssdp_responder():
+    """监听 M-SEARCH 并回复"""
+    sock = _create_ssdp_socket()
+    logger.info(f"SSDP 监听 {SSDP_PORT} (组播 {SSDP_MULTICAST})")
+
+    while True:
+        try:
+            data, addr = sock.recvfrom(4096)
+            data_str = data.decode('utf-8', errors='ignore')
+            # 必须锚定行首，否则 HOST: 239.255.255.250:1900 里的 "ST: " 会被误匹配
+            st = re.search(r'(?m)^ST:\s*(.+)', data_str, re.IGNORECASE)
+            st_value = st.group(1).strip() if st else ''
+            man = re.search(r'(?m)^MAN:\s*"(.+)"', data_str, re.IGNORECASE)
+            man_value = man.group(1).strip() if man else ''
+
+            if 'M-SEARCH' in data_str and man_value == 'ssdp:discover':
+                logger.info(f"SSDP M-SEARCH from {addr[0]}, ST={st_value[:80]}")
+                usn = f"uuid:{UUID}"
+                if st_value.startswith('urn:'):
+                    usn += f"::{st_value}"
+                response = (
+                    "HTTP/1.1 200 OK\r\n"
+                    f"CACHE-CONTROL: max-age=1800\r\n"
+                    f"DATE: {_ssdp_date()}\r\n"
+                    "EXT:\r\n"
+                    f"LOCATION: http://{LOCAL_IP}:{LISTEN_PORT}/description.xml\r\n"
+                    "SERVER: Linux/5.4 UPnP/1.0 BiliCast/1.0\r\n"
+                    f"ST: {st_value}\r\n"
+                    f"USN: {usn}\r\n"
+                    "Content-Length: 0\r\n\r\n"
+                )
+                sock.sendto(response.encode(), addr)
+        except Exception as e:
+            logger.error(f"SSDP error: {e}")
+
+def _get_gui_env() -> dict:
+    """探测并注入用户图形会话(GNOME Wayland)的显示环境变量。
+    cast_receiver 常驻后台启动，环境里没有 WAYLAND_DISPLAY/DISPLAY，
+    不注入的话 mpv 无法创建视频窗口（只有音频）。"""
+    env = os.environ.copy()
+    runtime = env.get('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')
+    env.setdefault('XDG_RUNTIME_DIR', runtime)
+    # Wayland socket 探测（GNOME 标准 wayland-0）
+    for i in range(8):
+        if os.path.exists(f'{runtime}/wayland-{i}'):
+            env.setdefault('WAYLAND_DISPLAY', f'wayland-{i}')
+            break
+    # Xwayland socket 探测
+    for i in range(8):
+        if os.path.exists(f'/tmp/.X11-unix/X{i}'):
+            env.setdefault('DISPLAY', f':{i}')
+            break
+    return env
+
+
+CURRENT_MPV_PID = None  # 当前投屏播放器 PID（新投屏前先关闭旧的）
+CURRENT_TITLE = ''  # 当前视频标题（用于 OnEpisodeSwitch 推送）
+CURRENT_QN = None  # 当前视频可用画质列表（QnDescription 结构，来自 playurl API）
+CURRENT_URI = ''  # 当前投屏 URL（SetAVTransportURI 传入，DLNA TrackURI/元数据用）
+BILI_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36'
+COOKIE_FILE = os.path.expanduser('~/.config/biliplay/cookies.txt')  # Netscape 格式，无则游客画质
+COOKIE_STATE_FILE = os.path.expanduser('~/.config/biliplay/cookie_state.json')
+COOKIE_CHECK_INTERVAL = 30 * 24 * 3600  # API 深度检测周期：30 天
+COOKIE_RETRY_INTERVAL = 3600  # 提取失败后重试间隔：1 小时
+COOKIE_NOTIFY_INTERVAL = 6 * 3600  # 失败弹窗限频：6 小时
+
+
+def _load_cookie_state() -> dict:
+    try:
+        with open(COOKIE_STATE_FILE) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _save_cookie_state(state: dict):
+    try:
+        os.makedirs(os.path.dirname(COOKIE_STATE_FILE), exist_ok=True)
+        with open(COOKIE_STATE_FILE, 'w') as f:
+            json.dump(state, f)
+    except Exception as e:
+        logger.error(f"cookie 状态保存失败: {e}")
+
+
+def _sessdata_expired() -> bool:
+    """本地检查 cookies.txt 里 SESSDATA 的过期时间（零成本，无网络）"""
+    try:
+        with open(COOKIE_FILE) as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith('#'):
+                    continue
+                fields = line.split('\t')
+                if len(fields) >= 7 and fields[5] == 'SESSDATA':
+                    expires = int(fields[4])
+                    if expires <= 0:  # 会话 cookie（无过期时间）视为未过期
+                        return False
+                    return expires < time.time()
+        return True  # 找不到 SESSDATA → 视为过期
+    except FileNotFoundError:
+        return True
+
+
+def _cookie_api_valid() -> bool:
+    """调 B 站 nav API 验证 cookie 登录态是否有效（~0.2s）"""
+    cookie = _load_bili_cookie()
+    if not cookie:
+        return False
+    try:
+        req = urllib.request.Request('https://api.bilibili.com/x/web-interface/nav',
+                                     headers={'User-Agent': BILI_UA, 'Referer': 'https://www.bilibili.com/',
+                                              'Cookie': cookie})
+        with urllib.request.urlopen(req, timeout=8) as r:
+            data = json.loads(r.read().decode())
+        return bool(data.get('data', {}).get('isLogin'))
+    except Exception:
+        return False
+
+
+def _notify_bili_relogin():
+    """桌面通知提醒重新登录 B 站"""
+    try:
+        subprocess.Popen(['notify-send', '-u', 'critical', 'B站投屏 - Cookie 失效',
+                          '无法自动获取 B 站登录状态，请在 Edge 浏览器重新登录 bilibili.com 后重试投屏'],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception as e:
+        logger.error(f"桌面通知失败: {e}")
+
+
+def _refresh_bili_cookie() -> bool:
+    """从 Edge 浏览器自动提取 B 站 cookie 并写入文件。成功返回 True"""
+    try:
+        import browser_cookie3 as bc  # 延迟导入，避免拖慢服务启动
+        cj = bc.edge(domain_name='bilibili.com')
+        lines = ['# Netscape HTTP Cookie File']
+        for c in cj:
+            domain = c.domain
+            if not domain.startswith('.'):
+                domain = '.' + domain
+            secure = 'TRUE' if c.secure else 'FALSE'
+            expires = str(int(c.expires)) if c.expires else '0'
+            lines.append(f'{domain}\tTRUE\t{c.path}\t{secure}\t{expires}\t{c.name}\t{c.value}')
+        os.makedirs(os.path.dirname(COOKIE_FILE), exist_ok=True)
+        with open(COOKIE_FILE, 'w') as f:
+            f.write('\n'.join(lines) + '\n')
+        logger.info(f"✅ 已自动从 Edge 重新提取 B 站 cookie（{len(cj)} 条）")
+        return True
+    except Exception as e:
+        logger.error(f"Edge cookie 提取失败: {e}")
+        return False
+
+
+def ensure_bili_cookie() -> str:
+    """确保 B 站 cookie 有效（供取流 API 使用）。每次起视频调用：
+    1) 本地检查 SESSDATA 过期时间（零成本）
+    2) 超过 30 天调 API 深度验证
+    3) 过期/无效 → 自动从 Edge 提取；失败 → 桌面通知（限频）+ 状态标记重试
+    返回 cookie 头字符串（可能为空串=游客）"""
+    state = _load_cookie_state()
+    now = time.time()
+    cookie = _load_bili_cookie()
+
+    # 需要重新提取的条件
+    need_refresh = False
+    if not cookie or _sessdata_expired():
+        need_refresh = True
+        reason = '本地检查过期'
+    elif now - state.get('last_api_check', 0) > COOKIE_CHECK_INTERVAL:
+        # 超过 30 天，API 深度验证
+        if not _cookie_api_valid():
+            need_refresh = True
+            reason = 'API 验证无效'
+        else:
+            state['last_api_check'] = now
+            _save_cookie_state(state)
+
+    if need_refresh:
+        # 重试限频：上次尝试距今超过 1 小时才再试
+        if now - state.get('last_attempt', 0) > COOKIE_RETRY_INTERVAL:
+            logger.info(f"cookie {reason}，尝试从 Edge 重新提取")
+            state['last_attempt'] = now
+            if _refresh_bili_cookie():
+                state.pop('expired', None)
+                state['last_api_check'] = now
+                _save_cookie_state(state)
+                return _load_bili_cookie()
+            else:
+                state['expired'] = True
+                _save_cookie_state(state)
+                # 弹窗限频：6 小时内不重复
+                if now - state.get('last_notify', 0) > COOKIE_NOTIFY_INTERVAL:
+                    state['last_notify'] = now
+                    _save_cookie_state(state)
+                    _notify_bili_relogin()
+        else:
+            logger.info("cookie 失效，距上次尝试不足 1 小时，跳过")
+    return _load_bili_cookie()
+
+
+def _load_bili_cookie() -> str:
+    """读取 Netscape 格式 cookie 文件，拼成 Cookie 头字符串；无文件返回空串（游客画质）"""
+    try:
+        with open(COOKIE_FILE) as f:
+            parts = []
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith('#'):
+                    continue
+                fields = line.split('\t')
+                if len(fields) >= 7:
+                    parts.append(f'{fields[5]}={fields[6]}')
+            return '; '.join(parts)
+    except FileNotFoundError:
+        return ''
+
+
+def get_bili_direct_link(aid, cid):
+    """B 站 API 直链解析（替代 yt-dlp 的页面解析，~0.3s vs 1.2s）。
+    有 cookie 时按账号权限拿高画质（大会员 4K/8K），无 cookie 游客 480P。
+    返回 (video_url, audio_url) dash 直链；失败返回 None（由调用方兜底）"""
+    cookie = ensure_bili_cookie()  # 自动检测/续期/提取
+    headers = {'User-Agent': BILI_UA, 'Referer': 'https://www.bilibili.com/'}
+    if cookie:
+        headers['Cookie'] = cookie
+
+    def _get(url):
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=8) as r:
+            return json.loads(r.read().decode())
+
+    try:
+        view = _get(f'https://api.bilibili.com/x/web-interface/view?aid={aid}')
+        if view.get('code') != 0:
+            logger.error(f"直链 view API 失败: {view.get('message')}")
+            return None
+        bvid = view['data']['bvid']
+        global CURRENT_TITLE
+        CURRENT_TITLE = view['data'].get('title', '')
+        # qn: 125=8K / 120=4K / 80=1080P；无 cookie 时 64 由服务器降级
+        qn = 125 if cookie else 64
+        fnval = 4048 if cookie else 16  # 4048 = dash+4K+8K+杜比等全特性
+        play = _get(f'https://api.bilibili.com/x/player/playurl?bvid={bvid}&cid={cid}&qn={qn}&fnval={fnval}&fourk=1')
+        if play.get('code') != 0 or not play.get('data', {}).get('dash'):
+            logger.error(f"直链 playurl API 失败: {play.get('message')}")
+            return None
+        dash = play['data']['dash']
+        # 保存真实画质列表（QnDescription 结构，对齐 TV 端 QnItem 字段）
+        global CURRENT_QN
+        try:
+            fmts = play['data'].get('support_formats', [])
+            qn_list = []
+            for f in fmts:
+                qn_list.append({
+                    'quality': f.get('quality', 0),
+                    'description': f.get('description', ''),
+                    'displayDesc': f.get('new_description', f.get('display_desc', '')),
+                    'needLogin': f.get('need_login', False),
+                    'needVip': f.get('need_vip', False),
+                    'superscript': f.get('superscript', ''),
+                })
+            CURRENT_QN = {'curQn': play['data'].get('quality', 0),
+                          'userDesireQn': qn,
+                          'supportQnList': qn_list}
+        except Exception as e:
+            logger.error(f"画质列表解析失败: {e}")
+        vlist = dash['video']
+        # 取最高画质流（video 列表按画质从高到低排序）
+        vurl = vlist[0]['base_url']
+        # 音频取最佳（flac > 320k > 192k）；flac 可能为 null
+        flac = dash.get('flac') or {}
+        alist = flac.get('audio') or dash['audio']
+        aurl = alist[0]['base_url'] if alist else ''
+        quality = play['data'].get('quality', '?')
+        logger.info(f"  画质: {quality} (cookie={'有' if cookie else '无'})")
+        return vurl, aurl
+    except Exception as e:
+        logger.error(f"直链解析异常: {e}")
+        return None
+
+
+def _close_old_players():
+    """关闭所有投屏 mpv（含服务重启后遗留的孤儿进程）。
+
+    用 --input-ipc-server=/tmp/bilicast-mpv.sock 特征识别——只有本系统
+    启动的投屏播放器带这个参数，用户手动开的 mpv 不受影响。
+    修复：服务重启后 CURRENT_MPV_PID 归零，旧服务启动的 mpv 变孤儿，
+    按 PID 关闭失效；特征扫描能兜底清理。"""
+    global CURRENT_MPV_PID
+    pids = set()
+    if CURRENT_MPV_PID:
+        pids.add(CURRENT_MPV_PID)
+        CURRENT_MPV_PID = None
+    try:
+        # 精确匹配进程名为 mpv 的（避免 -f 模式误匹配命令行含字面量的 shell）
+        out = subprocess.run(['pgrep', '-x', 'mpv'],
+                             capture_output=True, text=True, timeout=3).stdout
+        for line in out.split():
+            pid = line.strip()
+            if not pid.isdigit():
+                continue
+            try:
+                with open(f'/proc/{pid}/cmdline', 'rb') as f:
+                    cmd = f.read().decode(errors='ignore')
+                # 只关闭带本系统投屏 socket 特征的 mpv（手动开的 mpv 不受影响）
+                if MPV_SOCK in cmd:
+                    pids.add(int(pid))
+            except Exception:
+                pass
+    except Exception:
+        pass
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+            logger.info(f"  已关闭旧播放器 PID={pid}")
+        except ProcessLookupError:
+            pass
+        # 回收子进程僵尸（mpv 退出后父进程不 wait 会残留 <defunct>）
+        try:
+            os.waitpid(pid, os.WNOHANG)
+        except (ChildProcessError, ProcessLookupError):
+            pass
+
+
+def launch_biliplay(aid='', cid='', epid=''):
+    global CURRENT_MPV_PID
+    biliplay = os.path.expanduser("~/.local/bin/biliplay")
+    url = f"https://www.bilibili.com/video/av{aid}"
+    logger.info(f"🎬 启动播放: {url}")
+    # 1. 关闭旧的投屏播放器（PID 记录 + socket 特征双保险，避免多个 mpv 同时播放/窗口堆积）
+    _close_old_players()
+    # 2. 清理旧的 mpv IPC socket（mpv 不会自己删）
+    try:
+        os.remove(MPV_SOCK)
+    except FileNotFoundError:
+        pass
+    # 3. 启动新 mpv：全屏 + IPC 控制；播完自动退出(mpv 默认)
+    #    优先直链方案（~0.3s 解析，起播快），失败回退 biliplay/yt-dlp 路径
+    link = get_bili_direct_link(aid, cid)
+    if link:
+        vurl, aurl = link
+        logger.info("  使用 B 站 API 直链（快速起播）")
+        p = subprocess.Popen(['mpv', '--force-window=yes', '--fs',
+                              f'--input-ipc-server={MPV_SOCK}',
+                              '--title=Bilibili',
+                              # B 站 CDN 防盗链：必须带浏览器 UA + Referer，否则 403
+                              f'--http-header-fields=User-Agent:{BILI_UA}',
+                              '--http-header-fields=Referer:https://www.bilibili.com/',
+                              # 抗音频卡顿：dash 分离流的音频是独立 CDN 流，
+                              # 网络抖动会断音。大缓存 + cache-pause（缓存不足时暂停等缓冲，
+                              # 而不是断音）+ 高音频缓冲 + 300s 预读。
+                              '--audio-buffer=8', '--demuxer-max-bytes=256MiB',
+                              '--demuxer-max-back-bytes=64MiB',
+                              '--demuxer-readahead-secs=300', '--cache-pause=yes',
+                              vurl, f'--audio-file={aurl}'],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             env=_get_gui_env())
+    else:
+        logger.info("  直链失败，回退 yt-dlp 路径")
+        p = subprocess.Popen([biliplay, url, '--', '--fs', f'--input-ipc-server={MPV_SOCK}'],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             env=_get_gui_env())
+    CURRENT_MPV_PID = p.pid
+    logger.info(f"  播放器 PID={p.pid}（全屏 + IPC 控制）")
+
+# ─── DLNA HTTP 服务 ────────────────────────────
+class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
+    """多线程 HTTP 服务器"""
+    daemon_threads = True
+    nva_transferred = set()  # 已转移给 NVA 线程的 socket fd（不再由框架关闭）
+
+    def shutdown_request(self, request):
+        """跳过已转移连接的关闭：NVA 长连接由 NVA 线程全权管理"""
+        if request.fileno() in self.nva_transferred:
+            self.nva_transferred.discard(request.fileno())
+            return
+        super().shutdown_request(request)
+
+class DLNAHandler(BaseHTTPRequestHandler):
+    
+    def log_message(self, format, *args):
+        pass
+    
+    def do_GET(self):
+        if self.path == '/description.xml':
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/xml; charset="utf-8"')
+            self.end_headers()
+            self.wfile.write(DESCRIPTION_XML.encode())
+        elif '/dlna/' in self.path:
+            xml_file = self.path.split('/')[-1]
+            scpd = SCPD_XML.get(xml_file, '')
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/xml; charset="utf-8"')
+            self.end_headers()
+            self.wfile.write(scpd.encode())
+        else:
+            self.send_response(404); self.end_headers()
+    
+    def do_POST(self):
+        content_len = int(self.headers.get('Content-Length', 0))
+        body = self.rfile.read(content_len)
+        logger.info(f"POST {self.path} (len={content_len})")
+        
+        if '/action' in self.path:
+            response = handle_soap_action(body.decode())
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/xml; charset="utf-8"')
+            self.send_header('EXT', '')
+            self.end_headers()
+            self.wfile.write(response.encode())
+        else:
+            self.send_response(404); self.end_headers()
+    
+    # ─── NVA SETUP 拦截 ─────────────────────
+    def handle_one_request(self):
+        """拦截 SETUP NVA/1.0，其余交给标准流程"""
+        raw = self.rfile.readline(65537)
+        if not raw:
+            self.close_connection = True
+            return
+        
+        requestline = raw.decode('iso-8859-1').rstrip('\r\n')
+        self.requestline = requestline  # BaseHTTPRequestHandler 依赖此属性(log_request)
+        
+        # SETUP / RESTORE / STARTRESTORE → NVA 二进制帧模式
+        # （RESTORE=恢复上次投屏会话，STARTRESTORE=边播边恢复；都按连接升级处理）
+        if requestline.startswith(('SETUP', 'RESTORE', 'STARTRESTORE')):
+            self._do_nva_setup(requestline)
+            return
+        
+        # 否则走标准 HTTP 处理
+        words = requestline.split()
+        if len(words) >= 3:
+            self.command, self.path, self.request_version = words
+        elif len(words) == 2:
+            self.command, self.path = words
+            self.request_version = 'HTTP/0.9'
+        else:
+            self.close_connection = True; return
+        
+        # 解析标准 HTTP 头
+        self.headers = {}
+        while True:
+            line = self.rfile.readline(65537).decode('iso-8859-1').rstrip('\r\n')
+            if not line: break
+            if ':' in line:
+                k, v = line.split(':', 1)
+                self.headers[k.strip()] = v.strip()
+        
+        # 分发
+        mname = 'do_' + self.command
+        if hasattr(self, mname):
+            getattr(self, mname)()
+        else:
+            self.send_error(501, f"Unsupported method ({self.command})")
+        self.wfile.flush()
+    
+    def _do_nva_setup(self, requestline):
+        """处理 SETUP NVA/1.0 → 升级到 NVA 二进制帧长连接"""
+        logger.info(f"SETUP: {requestline}")
+        
+        # 解析请求头（客户端会带 Session/UUID）
+        headers = {}
+        while True:
+            line = self.rfile.readline(65537)
+            if not line or line in (b'\r\n', b'\n'):
+                break
+            if b':' in line:
+                k, v = line.split(b':', 1)
+                headers[k.strip().decode('iso-8859-1').lower()] = v.strip().decode('iso-8859-1')
+        session = headers.get('session', '')
+        logger.info(f"  Session={session[-8:] if session else '(空)'} UUID={headers.get('uuid', '')[-8:]}")
+        
+        # 发送 200 响应（NVA 握手头：回显 Session + 设备 UUID + NvaVersion）
+        resp = (
+            "HTTP/1.1 200 OK\r\n"
+            "Connection: keep-alive\r\n"
+            "Server: BiliCast/1.0\r\n"
+            f"Session: {session}\r\n"
+            f"UUID: uuid:{UUID}\r\n"
+            "NvaVersion: 1\r\n"
+            "\r\n"
+        )
+        self.wfile.write(resp.encode())
+        self.wfile.flush()
+        
+        # 转移连接：注册 fd 阻止框架关闭，socket 直接交给 NVA 线程
+        self.server.nva_transferred.add(self.connection.fileno())
+        sock = self.connection
+        self.close_connection = True
+        threading.Thread(target=handle_nva_session, args=(sock, self.client_address), daemon=True).start()
+
+# ─── SOAP 处理 ─────────────────────────────────
+def _fmt_time(seconds) -> str:
+    """秒 → HH:MM:SS（DLNA 时间格式）"""
+    seconds = max(0, int(seconds))
+    return f'{seconds // 3600:02d}:{(seconds % 3600) // 60:02d}:{seconds % 60:02d}'
+
+
+def _didl_metadata() -> str:
+    """构造 DIDL-Lite 元数据（DLNA TrackMetaData），含标题与分辨率（实际播放画质）"""
+    from xml.sax.saxutils import escape
+    title = escape(CURRENT_TITLE or 'Bilibili')
+    uri = escape(CURRENT_URI)
+    # 分辨率按实际画质上报（curQn: 120=4K 125=8K 80=1080P 64=720P 32=480P）
+    qn = (CURRENT_QN or {}).get('curQn', 0)
+    res_map = {125: '7680x4320', 120: '3840x2160', 112: '1920x1080', 80: '1920x1080', 64: '1280x720', 32: '854x480'}
+    res = res_map.get(qn, '1920x1080')
+    return (f'<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" '
+            f'xmlns:dc="http://purl.org/dc/elements/1.1/" '
+            f'xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" '
+            f'xmlns:dlna="urn:schemas-dlna-org:metadata-1-0/">'
+            f'<item id="0" parentID="0" restricted="1">'
+            f'<dc:title>{title}</dc:title>'
+            f'<res protocolInfo="http-get:*:video/mp4:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000" '
+            f'resolution="{res}">{uri}</res>'
+            f'<upnp:class>object.item.videoItem</upnp:class>'
+            f'</item></DIDL-Lite>')
+
+
+def _parse_dlna_time(t: str) -> int:
+    """HH:MM:SS → 秒"""
+    try:
+        parts = t.split(':')
+        if len(parts) == 3:
+            return int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
+        if len(parts) == 2:
+            return int(parts[0]) * 60 + int(parts[1])
+        return int(parts[0])
+    except Exception:
+        return 0
+
+
+def handle_soap_action(body: str) -> str:
+    try:
+        root = ET.fromstring(body)
+        soap_body = root.find('.//{http://schemas.xmlsoap.org/soap/envelope/}Body')
+        if soap_body is None: return soap_response("")
+        action_elem = list(soap_body)[0]
+        action_name = action_elem.tag.split('}')[1]
+        logger.info(f"SOAP: {action_name}")
+
+        AV = 'urn:schemas-upnp-org:service:AVTransport:1'
+
+        def arg(name):
+            for child in action_elem:
+                if child.tag.split('}')[-1] == name:
+                    return (child.text or '').strip()
+            return ''
+
+        # SetAVTransportURI — 投屏入口（URL 带 nva_ext → aid/cid → 全画质直链）
+        if action_name == 'SetAVTransportURI':
+            uri = arg('CurrentURI')
+            logger.info(f"  URL: {uri[:120]}...")
+            global CURRENT_URI
+            CURRENT_URI = uri
+            if 'nva_ext' in uri:
+                try:
+                    parsed = urllib.parse.parse_qs(urllib.parse.urlparse(uri).query)
+                    nva_ext = parsed.get('nva_ext', [''])[0]
+                    info = json.loads(nva_ext).get('content', {})
+                    aid, cid = info.get('aid', ''), info.get('cid', '')
+                    logger.info(f"  ✅ nva_ext: aid={aid}, cid={cid}")
+                    launch_biliplay(aid, cid)
+                except Exception as e:
+                    logger.error(f"nva_ext 解析失败: {e}")
+            return soap_response(f'<u:SetAVTransportURIResponse xmlns:u="{AV}"/>')
+
+        # GetPositionInfo — 进度查询（iPad 面板每秒轮询）
+        elif action_name == 'GetPositionInfo':
+            pos = mpv_get_prop('time-pos')
+            duration = mpv_get_prop('duration')
+            pos_s = float(pos) if pos is not None else 0.0
+            dur_s = float(duration) if duration else 0.0
+            from xml.sax.saxutils import escape
+            meta = escape(_didl_metadata())
+            return soap_response(f"""<u:GetPositionInfoResponse xmlns:u="{AV}">
+              <Track>1</Track>
+              <TrackDuration>{_fmt_time(dur_s)}</TrackDuration>
+              <TrackMetaData>{meta}</TrackMetaData>
+              <TrackURI>{escape(CURRENT_URI)}</TrackURI>
+              <RelTime>{_fmt_time(pos_s)}</RelTime>
+              <AbsTime>{_fmt_time(pos_s)}</AbsTime>
+              <RelCount>2147483647</RelCount>
+              <AbsCount>2147483647</AbsCount>
+            </u:GetPositionInfoResponse>""")
+
+        # GetTransportInfo — 播放状态查询（iPad 面板每秒轮询）
+        elif action_name == 'GetTransportInfo':
+            paused = mpv_get_prop('pause')
+            pos = mpv_get_prop('time-pos')
+            if paused is None:
+                state = 'NO_MEDIA_PRESENT'
+            elif paused:
+                state = 'PAUSED_PLAYBACK'
+            else:
+                state = 'PLAYING' if pos is not None else 'STOPPED'
+            return soap_response(f"""<u:GetTransportInfoResponse xmlns:u="{AV}">
+              <CurrentTransportState>{state}</CurrentTransportState>
+              <CurrentTransportStatus>OK</CurrentTransportStatus>
+              <CurrentSpeed>1</CurrentSpeed>
+            </u:GetTransportInfoResponse>""")
+
+        # GetMediaInfo — 媒体信息（时长/标题）
+        elif action_name == 'GetMediaInfo':
+            duration = mpv_get_prop('duration')
+            dur_s = float(duration) if duration else 0.0
+            from xml.sax.saxutils import escape
+            meta = escape(_didl_metadata())
+            return soap_response(f"""<u:GetMediaInfoResponse xmlns:u="{AV}">
+              <NrTracks>1</NrTracks>
+              <MediaDuration>{_fmt_time(dur_s)}</MediaDuration>
+              <CurrentURI>{escape(CURRENT_URI)}</CurrentURI>
+              <CurrentURIMetaData>{meta}</CurrentURIMetaData>
+              <NextURI></NextURI>
+              <NextURIMetaData></NextURIMetaData>
+              <PlayMedium>NETWORK</PlayMedium>
+              <RecordMedium>NOT_IMPLEMENTED</RecordMedium>
+              <WriteStatus>NOT_IMPLEMENTED</WriteStatus>
+            </u:GetMediaInfoResponse>""")
+
+        # Play / Pause / Stop / Seek — 控制命令（映射 mpv）
+        elif action_name == 'Play':
+            mpv_control('set', 'pause', 'no')
+            return soap_response(f'<u:PlayResponse xmlns:u="{AV}"/>')
+        elif action_name == 'Pause':
+            mpv_control('set', 'pause', 'yes')
+            return soap_response(f'<u:PauseResponse xmlns:u="{AV}"/>')
+        elif action_name == 'Stop':
+            mpv_control('quit')
+            return soap_response(f'<u:StopResponse xmlns:u="{AV}"/>')
+        elif action_name == 'Seek':
+            target = arg('Target')
+            ts = _parse_dlna_time(target)
+            logger.info(f"  Seek: {target} -> {ts}s")
+            mpv_control('seek', ts, 'absolute')
+            return soap_response(f'<u:SeekResponse xmlns:u="{AV}"/>')
+
+        # GetAppInfo — NVA 协议握手（保留，兼容走 NVA 通道的客户端）
+        elif action_name == 'GetAppInfo':
+            return soap_response("""
+            <u:GetAppInfoResponse xmlns:u="urn:app-bilibili-com:service:NirvanaControl:3">
+              <PackageName>com.xiaodianshi.tv.yst</PackageName>
+              <AppKey>0000000000000000</AppKey>
+              <Signature>0000000000000000</Signature>
+              <CurrentSignedIn>1</CurrentSignedIn>
+            </u:GetAppInfoResponse>""")
+
+        return soap_response("")
+    except Exception as e:
+        logger.error(f"SOAP error: {e}")
+        return soap_response("")
+
+def soap_response(inner: str) -> str:
+    return f"""<?xml version="1.0"?>
+<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"
+            s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
+  <s:Body>{inner}</s:Body>
+</s:Envelope>"""
+
+# ─── SCPD ──────────────────────────────────────
+_scpd_root = ET.parse(HERE / 'SCDP.xml').getroot()
+SCPD_XML = {}
+for _svc in _scpd_root.findall('service'):
+    _name = _svc.get('name')
+    _scpd_elem = _svc.find('{*}scpd')
+    if _name and _scpd_elem is not None:
+        SCPD_XML[_name] = ET.tostring(_scpd_elem, encoding='unicode')
+
+# ─── 启动 ──────────────────────────────────────
+def main():
+    # 启动 SSDP 响应 + 主动 NOTIFY 广播
+    threading.Thread(target=ssdp_responder, daemon=True).start()
+    threading.Thread(target=ssdp_notify_loop, daemon=True).start()
+    # 播放状态上报线程（推送给 iPad 进度条/播放按钮）
+    threading.Thread(target=status_pusher_loop, daemon=True).start()
+
+    server = ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), DLNAHandler)
+    logger.info(f"DLNA 服务: http://{LOCAL_IP}:{LISTEN_PORT}")
+    logger.info(f"设备名: {FRIENDLY_NAME}")
+    logger.info("=" * 50)
+    logger.info("等待投屏...")
+    logger.info("=" * 50)
+    
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        logger.info("退出")
+        server.shutdown()
+
+if __name__ == '__main__':
+    main()

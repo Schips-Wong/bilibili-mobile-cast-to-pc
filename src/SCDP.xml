@@ -1,0 +1,96 @@
+<?xml version="1.0"?>
+<scpdCollection>
+  <service name="AVTransport.xml">
+    <scpd xmlns="urn:schemas-upnp-org:service-1-0">
+      <specVersion><major>1</major><minor>0</minor></specVersion>
+      <actionList>
+        <action><name>SetAVTransportURI</name>
+          <argumentList>
+            <argument><name>InstanceID</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_InstanceID</relatedStateVariable></argument>
+            <argument><name>CurrentURI</name><direction>in</direction><relatedStateVariable>AVTransportURI</relatedStateVariable></argument>
+            <argument><name>CurrentURIMetaData</name><direction>in</direction><relatedStateVariable>AVTransportURIMetaData</relatedStateVariable></argument>
+          </argumentList>
+        </action>
+        <action><name>Play</name></action><action><name>Pause</name></action><action><name>Stop</name></action>
+        <action><name>Seek</name>
+          <argumentList>
+            <argument><name>InstanceID</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_InstanceID</relatedStateVariable></argument>
+            <argument><name>Unit</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_SeekMode</relatedStateVariable></argument>
+            <argument><name>Target</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_SeekTarget</relatedStateVariable></argument>
+          </argumentList>
+        </action>
+        <action><name>GetPositionInfo</name>
+          <argumentList>
+            <argument><name>RelTime</name><direction>out</direction><relatedStateVariable>RelativeTimePosition</relatedStateVariable></argument>
+            <argument><name>AbsTime</name><direction>out</direction><relatedStateVariable>AbsoluteTimePosition</relatedStateVariable></argument>
+          </argumentList>
+        </action>
+        <action><name>GetTransportInfo</name>
+          <argumentList>
+            <argument><name>CurrentTransportState</name><direction>out</direction><relatedStateVariable>TransportState</relatedStateVariable></argument>
+          </argumentList>
+        </action>
+      </actionList>
+      <serviceStateTable>
+        <stateVariable sendEvents="no"><name>A_ARG_TYPE_InstanceID</name><dataType>ui4</dataType></stateVariable>
+        <stateVariable sendEvents="yes"><name>AVTransportURI</name><dataType>string</dataType></stateVariable>
+        <stateVariable sendEvents="yes"><name>AVTransportURIMetaData</name><dataType>string</dataType></stateVariable>
+        <stateVariable sendEvents="yes"><name>TransportState</name><dataType>string</dataType><allowedValueList><allowedValue>PLAYING</allowedValue><allowedValue>PAUSED_PLAYBACK</allowedValue><allowedValue>STOPPED</allowedValue><allowedValue>NO_MEDIA_PRESENT</allowedValue></allowedValueList></stateVariable>
+        <stateVariable sendEvents="no"><name>A_ARG_TYPE_SeekMode</name><dataType>string</dataType></stateVariable>
+        <stateVariable sendEvents="no"><name>A_ARG_TYPE_SeekTarget</name><dataType>string</dataType></stateVariable>
+        <stateVariable sendEvents="yes"><name>RelativeTimePosition</name><dataType>string</dataType></stateVariable>
+        <stateVariable sendEvents="yes"><name>AbsoluteTimePosition</name><dataType>string</dataType></stateVariable>
+      </serviceStateTable>
+    </scpd>
+  </service>
+  <service name="RenderingControl.xml">
+    <scpd xmlns="urn:schemas-upnp-org:service-1-0">
+      <specVersion><major>1</major><minor>0</minor></specVersion>
+      <actionList>
+        <action><name>SetVolume</name></action><action><name>GetVolume</name></action><action><name>SetMute</name></action>
+      </actionList>
+      <serviceStateTable>
+        <stateVariable sendEvents="yes"><name>Volume</name><dataType>ui2</dataType></stateVariable>
+        <stateVariable sendEvents="yes"><name>Mute</name><dataType>boolean</dataType></stateVariable>
+      </serviceStateTable>
+    </scpd>
+  </service>
+  <service name="ConnectionManager.xml">
+    <scpd xmlns="urn:schemas-upnp-org:service-1-0">
+      <specVersion><major>1</major><minor>0</minor></specVersion>
+      <actionList><action><name>GetProtocolInfo</name></action></actionList>
+      <serviceStateTable>
+        <stateVariable sendEvents="no"><name>SourceProtocolInfo</name><dataType>string</dataType></stateVariable>
+        <stateVariable sendEvents="no"><name>SinkProtocolInfo</name><dataType>string</dataType></stateVariable>
+      </serviceStateTable>
+    </scpd>
+  </service>
+  <service name="NirvanaControl.xml">
+    <scpd xmlns="urn:schemas-upnp-org:service-1-0">
+      <specVersion><major>1</major><minor>0</minor></specVersion>
+      <actionList>
+        <action><name>GetAppInfo</name>
+          <argumentList>
+            <argument><name>PackageName</name><direction>out</direction><relatedStateVariable>A_ARG_TYPE_PackageName</relatedStateVariable></argument>
+            <argument><name>AppKey</name><direction>out</direction><relatedStateVariable>A_ARG_TYPE_AppKey</relatedStateVariable></argument>
+            <argument><name>Signature</name><direction>out</direction><relatedStateVariable>A_ARG_TYPE_Signature</relatedStateVariable></argument>
+            <argument><name>CurrentSignedIn</name><direction>out</direction><relatedStateVariable>SignedIn</relatedStateVariable></argument>
+          </argumentList>
+        </action>
+        <action><name>GetPlayInfo</name>
+          <argumentList>
+            <argument><name>Params</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_UnlimitedString</relatedStateVariable></argument>
+            <argument><name>Content</name><direction>out</direction><relatedStateVariable>A_ARG_TYPE_UnlimitedString</relatedStateVariable></argument>
+          </argumentList>
+        </action>
+      </actionList>
+      <serviceStateTable>
+        <stateVariable sendEvents="no"><name>A_ARG_TYPE_UnlimitedString</name><dataType>string</dataType></stateVariable>
+        <stateVariable sendEvents="no"><name>A_ARG_TYPE_PackageName</name><dataType>string</dataType><defaultValue>com.xiaodianshi.tv.yst</defaultValue></stateVariable>
+        <stateVariable sendEvents="no"><name>A_ARG_TYPE_AppKey</name><dataType>string</dataType><defaultValue>0000000000000000</defaultValue></stateVariable>
+        <stateVariable sendEvents="no"><name>A_ARG_TYPE_Signature</name><dataType>string</dataType><defaultValue>0000000000000000</defaultValue></stateVariable>
+        <stateVariable sendEvents="no"><name>SignedIn</name><dataType>boolean</dataType><defaultValue>1</defaultValue></stateVariable>
+      </serviceStateTable>
+    </scpd>
+  </service>
+</scpdCollection>

@@ -1,0 +1,14 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 逆向参考文件（第三方 APK，27MB，版权/体积原因不入库）
+ref/*.apk
+
+# 运行时文件
+*.sock
+cookies.txt
+*.pcap
