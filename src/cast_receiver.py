@@ -302,6 +302,27 @@ def send_nva_res(sock, counter, data=None):
         pass
 
 
+def _nva_number(params, keys):
+    """从 NVA 命令参数里取数值（兼容 params 直接是数字/字符串/键值对象）"""
+    if isinstance(params, bool):
+        return None
+    if isinstance(params, (int, float)):
+        return float(params)
+    if isinstance(params, dict):
+        for key in keys:
+            v = params.get(key)
+            if isinstance(v, bool):
+                continue
+            if isinstance(v, (int, float)):
+                return float(v)
+            if isinstance(v, str):
+                try:
+                    return float(v)
+                except ValueError:
+                    pass
+    return None
+
+
 def handle_nva_cmd(sock, method, counter, params):
     """处理客户端命令并回响应帧"""
     logger.info(f"NVA cmd: {method} params={json.dumps(params, ensure_ascii=False)[:200] if params else None}")
@@ -343,9 +364,18 @@ def handle_nva_cmd(sock, method, counter, params):
         ts = (params or {}).get('seekTs', 0)
         logger.info(f"  seekTs={ts}s")
         mpv_control('seek', ts, 'absolute')
+    elif method == 'SwitchSpeed':
+        speed = _nva_number(params, ('speed', 'playSpeed', 'rate'))
+        if speed is not None:
+            speed = max(0.25, min(4.0, float(speed)))
+            logger.info(f"  倍速: {speed:g}x")
+            mpv_control('set', 'speed', f'{speed:g}')
+    elif method == 'SwitchQn':
+        qn = _nva_number(params, ('qn', 'quality', 'curQn'))
+        if qn is not None:
+            switch_quality(int(qn))
     elif method == 'Stop':
         mpv_control('quit')
-    # 其余命令（SetVolume/SwitchSpeed/SwitchQn...）先空响应确认
     send_nva_res(sock, counter)
 
 
@@ -607,6 +637,9 @@ def _get_gui_env() -> dict:
 
 
 CURRENT_MPV_PID = None  # 当前投屏播放器 PID（新投屏前先关闭旧的）
+CURRENT_AID = ''
+CURRENT_CID = ''
+CURRENT_EPID = 0  # 当前投屏的 aid/cid/epId（倍速/画质切换需要重新解析直链）
 CURRENT_MPV_PROC = None  # 当前投屏播放器 Popen（terminate 后 wait 回收，避免僵尸/句柄泄漏）
 CURRENT_TITLE = ''  # 当前视频标题（用于 OnEpisodeSwitch 推送）
 CURRENT_QN = None  # 当前视频可用画质列表（QnDescription 结构，来自 playurl API）
@@ -777,9 +810,10 @@ def _load_bili_cookie() -> str:
         return ''
 
 
-def get_bili_direct_link(aid, cid):
+def get_bili_direct_link(aid, cid, qn=None):
     """B 站 API 直链解析（替代 yt-dlp 的页面解析，~0.3s vs 1.2s）。
     有 cookie 时按账号权限拿高画质（大会员 4K/8K），无 cookie 游客 480P。
+    qn 指定目标画质（如 80=1080P/120=4K），None 时自动取最高可用。
     返回 (video_url, audio_url) dash 直链；失败返回 None（由调用方兜底）"""
     cookie = ensure_bili_cookie()  # 自动检测/续期/提取
     headers = {'User-Agent': BILI_UA, 'Referer': 'https://www.bilibili.com/'}
@@ -800,7 +834,7 @@ def get_bili_direct_link(aid, cid):
         global CURRENT_TITLE
         CURRENT_TITLE = view['data'].get('title', '')
         # qn: 125=8K / 120=4K / 80=1080P；无 cookie 时 64 由服务器降级
-        qn = 125 if cookie else 64
+        qn = int(qn) if qn else (125 if cookie else 64)
         fnval = 4048 if cookie else 16  # 4048 = dash+4K+8K+杜比等全特性
         play = _get(f'https://api.bilibili.com/x/player/playurl?bvid={bvid}&cid={cid}&qn={qn}&fnval={fnval}&fourk=1')
         if play.get('code') != 0 or not play.get('data', {}).get('dash'):
@@ -942,10 +976,14 @@ def _find_mpv():
     return None
 
 
-def launch_biliplay(aid='', cid='', epid=''):
-    global CURRENT_MPV_PID, CURRENT_MPV_PROC
+def launch_biliplay(aid='', cid='', epid='', qn=None, start_pos=0.0, paused=False):
+    """启动投屏播放；qn 指定画质，start_pos/paused 用于切画质时保留进度与暂停状态。
+    返回是否成功启动播放器。"""
+    global CURRENT_MPV_PID, CURRENT_MPV_PROC, CURRENT_AID, CURRENT_CID, CURRENT_EPID
+    CURRENT_AID, CURRENT_CID, CURRENT_EPID = aid, cid, epid
     url = f"https://www.bilibili.com/video/av{aid}"
-    logger.info(f"🎬 启动播放: {url}")
+    logger.info(f"🎬 启动播放: {url}"
+                + (f" @ {start_pos:.1f}s 画质={qn}" if qn or start_pos else ""))
     # 1. 关闭旧的投屏播放器（PID 记录 + IPC 特征双保险，避免多个 mpv 同时播放/窗口堆积）
     #    清理属于尽力而为，失败也不能挡住新一集的播放
     try:
@@ -961,7 +999,7 @@ def launch_biliplay(aid='', cid='', epid=''):
     # 3. 启动新 mpv：全屏 + IPC 控制；播完自动退出(mpv 默认)
     #    优先直链方案（~0.3s 解析，起播快），失败回退 biliplay/yt-dlp 路径
     mpv = _find_mpv() or 'mpv'
-    link = get_bili_direct_link(aid, cid)
+    link = get_bili_direct_link(aid, cid, qn)
     if link:
         vurl, aurl = link
         logger.info("  使用 B 站 API 直链（快速起播）")
@@ -976,9 +1014,15 @@ def launch_biliplay(aid='', cid='', epid=''):
                # 而不是断音）+ 高音频缓冲 + 300s 预读。
                '--audio-buffer=8', '--demuxer-max-bytes=256MiB',
                '--demuxer-max-back-bytes=64MiB',
-               '--demuxer-readahead-secs=300', '--cache-pause=yes',
-               vurl, f'--audio-file={aurl}']
+               '--demuxer-readahead-secs=300', '--cache-pause=yes']
+        if start_pos and start_pos > 1:
+            cmd.append(f'--start={start_pos:.3f}')
+        if paused:
+            cmd.append('--pause=yes')
+        cmd += [vurl, f'--audio-file={aurl}']
     else:
+        if qn or start_pos:
+            logger.warning("  直链失败，无法按指定画质/进度切换（回退页面播放）")
         biliplay = _find_biliplay()
         if biliplay:
             logger.info("  直链失败，回退 biliplay/yt-dlp 路径")
@@ -991,10 +1035,29 @@ def launch_biliplay(aid='', cid='', epid=''):
                              env=_get_gui_env())
     except OSError as e:
         logger.error(f"启动播放器失败（请确认已安装 mpv 并加入 PATH，找不到可执行文件: {cmd[0]}）: {e}")
-        return
+        return False
     CURRENT_MPV_PID = p.pid
     CURRENT_MPV_PROC = p
     logger.info(f"  播放器 PID={p.pid}（全屏 + IPC 控制）")
+    return True
+
+
+def switch_quality(qn):
+    """按指定画质重新解析直链并重开播放器，保留进度与暂停状态。"""
+    if not (CURRENT_AID and CURRENT_CID):
+        logger.warning("SwitchQn: 当前没有投屏记录，忽略")
+        return
+    cur_qn = (CURRENT_QN or {}).get('curQn')
+    if cur_qn == qn:
+        logger.info(f"SwitchQn: 已经是画质 {qn}，无需切换")
+        return
+    pos = mpv_get_prop('time-pos')
+    pos = float(pos) if pos is not None else 0.0
+    paused = bool(mpv_get_prop('pause'))
+    logger.info(f"SwitchQn: {cur_qn} -> {qn} @ {pos:.1f}s (paused={paused})")
+    if launch_biliplay(CURRENT_AID, CURRENT_CID, CURRENT_EPID, qn=qn, start_pos=pos, paused=paused):
+        # 推送新画质列表（qnDesc 已由 get_bili_direct_link 更新）
+        _broadcast_play_start(CURRENT_AID, CURRENT_CID, CURRENT_EPID)
 
 # ─── DLNA HTTP 服务 ────────────────────────────
 class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
@@ -1254,10 +1317,13 @@ def handle_soap_action(body: str, service: str = 'AVTransport') -> str:
                 state = 'TRANSITIONING'
             else:
                 state = 'PLAYING'
+            speed = mpv_get_prop('speed')
+            if not isinstance(speed, (int, float)) or speed <= 0:
+                speed = 1
             return soap_response(f"""<u:GetTransportInfoResponse xmlns:u="{NS}">
               <CurrentTransportState>{state}</CurrentTransportState>
               <CurrentTransportStatus>OK</CurrentTransportStatus>
-              <CurrentSpeed>1</CurrentSpeed>
+              <CurrentSpeed>{speed:g}</CurrentSpeed>
             </u:GetTransportInfoResponse>""")
 
         # GetMediaInfo — 媒体信息（时长/标题）
@@ -1331,6 +1397,15 @@ def handle_soap_action(body: str, service: str = 'AVTransport') -> str:
 
         # Play / Pause / Stop / Seek — 控制命令（映射 mpv）
         elif action_name == 'Play':
+            speed = arg('Speed')
+            if speed:
+                try:
+                    sp = float(speed)
+                    if sp > 0 and abs(sp - 1.0) > 1e-6:
+                        logger.info(f"  倍速: {sp:g}x")
+                        mpv_control('set', 'speed', f'{sp:g}')
+                except ValueError:
+                    pass
             mpv_control('set', 'pause', 'no')
             return soap_response(f'<u:PlayResponse xmlns:u="{NS}"/>')
         elif action_name == 'Pause':
