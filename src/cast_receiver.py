@@ -5,7 +5,7 @@ BiliCast Receiver — B站 NVA 投屏接收器
 
 架构: SSDP (UDP多播) + DLNA HTTP + NVA TCP 长连接
 """
-import os, re, sys, json, time, struct, socket, logging, threading, subprocess, urllib.parse, urllib.request, email.utils, signal
+import os, re, sys, json, time, struct, socket, shutil, tempfile, logging, threading, subprocess, urllib.parse, urllib.request, email.utils, signal
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
 from xml.etree import ElementTree as ET
@@ -22,6 +22,7 @@ SSDP_PORT, SSDP_MULTICAST = 1900, "239.255.255.250"
 UUID = "bilicast-sniffer-v2"
 FRIENDLY_NAME = "我的小电视"
 APP_KEY, APP_SEC = '4ebafd7c4951b366', '8cb98205e9b2ad3669aad0fce12a4c13'
+SERVER_HEADER = f"{'Windows' if sys.platform.startswith('win') else 'Linux'} UPnP/1.0 BiliCast/1.0"
 
 # ─── NVA 协议常量（参考 Macast nirvana 实现）──────────────────
 # 帧头: 1字节标记 + 1字节类型 + 4字节counter(大端)
@@ -29,29 +30,49 @@ NVA_SEND_CMD = 0xE0   # 命令帧: 0xe0 + all_l(2=无参/3=带参) + counter + 1
 NVA_RET_CMD = 0xC0    # 响应帧: 0xc0 + all_l(0=空/1=带数据) + counter [,len,json]
 NVA_PING = 0xE4       # 心跳帧: 0xe4 + 0 + counter (6字节)
 NVA_COMMAND = b'Command'  # 命令帧内嵌的 7 字节常量
-MPV_SOCK = '/tmp/bilicast-mpv.sock'  # mpv JSON-RPC IPC socket（iPad 端控制用）
+
+IS_WIN = sys.platform.startswith('win')
+# mpv JSON-RPC IPC 端点：Windows 用命名管道，类 Unix 用临时目录下的 unix socket
+MPV_SOCK = (r'\\.\pipe\bilicast-mpv' if IS_WIN
+            else os.path.join(tempfile.gettempdir(), 'bilicast-mpv.sock'))
+
+
+def _mpv_ipc(request: dict, timeout=1):
+    """向 mpv IPC 发送一条 JSON-RPC 请求，返回解析后的响应 dict；失败返回 None"""
+    payload = json.dumps(request).encode() + b'\n'
+    try:
+        if IS_WIN:
+            # Windows 的 mpv IPC 是命名管道，按文件方式读写
+            fd = os.open(MPV_SOCK, os.O_RDWR)
+            try:
+                os.write(fd, payload)
+                raw = os.read(fd, 4096)
+            finally:
+                os.close(fd)
+        else:
+            if not os.path.exists(MPV_SOCK):
+                return None
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                s.settimeout(timeout)
+                s.connect(MPV_SOCK)
+                s.sendall(payload)
+                raw = s.recv(4096)
+            finally:
+                s.close()
+        return json.loads(raw.decode()) if raw and raw.strip() else None
+    except Exception:
+        return None
 
 
 def mpv_control(*args) -> bool:
     """向 mpv IPC 发送 JSON-RPC 命令（如 set pause / seek / quit），失败静默返回 False"""
-    try:
-        if not os.path.exists(MPV_SOCK):
-            logger.warning(f"mpv IPC socket 不存在: {MPV_SOCK}")
-            return False
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(1)
-        s.connect(MPV_SOCK)
-        s.sendall(json.dumps({"command": list(args)}).encode() + b'\n')
-        try:
-            resp = s.recv(4096).decode()
-            logger.info(f"mpv IPC: {' '.join(map(str, args))} -> {resp[:100]}")
-        except Exception:
-            pass
-        s.close()
-        return True
-    except Exception as e:
-        logger.error(f"mpv IPC 错误: {e}")
+    reply = _mpv_ipc({"command": list(args)})
+    if reply is None:
+        logger.warning(f"mpv IPC 不可用: {MPV_SOCK}")
         return False
+    logger.info(f"mpv IPC: {' '.join(map(str, args))} -> {str(reply)[:100]}")
+    return True
 
 
 def build_nva_res(counter, data=None) -> bytes:
@@ -105,18 +126,8 @@ def nva_broadcast(cmd, data=None):
 
 def mpv_get_prop(prop):
     """从 mpv IPC 读属性；失败返回 None"""
-    try:
-        if not os.path.exists(MPV_SOCK):
-            return None
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(1)
-        s.connect(MPV_SOCK)
-        s.sendall(json.dumps({"command": ["get_property", prop]}).encode() + b'\n')
-        resp = s.recv(4096).decode()
-        s.close()
-        return json.loads(resp).get('data')
-    except Exception:
-        return None
+    reply = _mpv_ipc({"command": ["get_property", prop]})
+    return reply.get('data') if isinstance(reply, dict) else None
 
 
 def _broadcast_play_start(aid, cid, epid=0):
@@ -418,13 +429,22 @@ def _create_ssdp_socket() -> socket.socket:
     """创建绑定到组播组的 UDP socket"""
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+    # Windows 不提供 SO_REUSEPORT
+    if hasattr(socket, 'SO_REUSEPORT'):
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
     # 组播 TTL（至少 4，确保穿一层路由）
     sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 4)
-    # 加入组播组，绑定到检测到的局域网接口
-    mreq = struct.pack("4s4s", socket.inet_aton(SSDP_MULTICAST), socket.inet_aton(LOCAL_IP))
-    sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+    # Windows 要求先绑定再加入组播组
     sock.bind(('', SSDP_PORT))
+    # 加入组播组，优先绑定到检测到的局域网接口
+    try:
+        mreq = struct.pack("4s4s", socket.inet_aton(SSDP_MULTICAST), socket.inet_aton(LOCAL_IP))
+        sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+    except OSError as e:
+        # 多网卡/虚拟网卡环境下指定接口可能无效，回退到默认接口
+        logger.warning(f"指定接口加入组播失败({e})，改用默认接口")
+        mreq = struct.pack("4s4s", socket.inet_aton(SSDP_MULTICAST), socket.inet_aton('0.0.0.0'))
+        sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
     return sock
 
 
@@ -443,7 +463,7 @@ def ssdp_notify_loop():
                 f"LOCATION: http://{LOCAL_IP}:{LISTEN_PORT}/description.xml\r\n"
                 f"NT: {nt}\r\n"
                 "NTS: ssdp:alive\r\n"
-                f"SERVER: Linux/5.4 UPnP/1.0 BiliCast/1.0\r\n"
+                f"SERVER: {SERVER_HEADER}\r\n"
                 f"USN: {usn}\r\n"
                 f"DATE: {_ssdp_date()}\r\n\r\n"
             )
@@ -477,7 +497,7 @@ def ssdp_responder():
                     f"DATE: {_ssdp_date()}\r\n"
                     "EXT:\r\n"
                     f"LOCATION: http://{LOCAL_IP}:{LISTEN_PORT}/description.xml\r\n"
-                    "SERVER: Linux/5.4 UPnP/1.0 BiliCast/1.0\r\n"
+                    "SERVER: " + SERVER_HEADER + "\r\n"
                     f"ST: {st_value}\r\n"
                     f"USN: {usn}\r\n"
                     "Content-Length: 0\r\n\r\n"
@@ -489,8 +509,11 @@ def ssdp_responder():
 def _get_gui_env() -> dict:
     """探测并注入用户图形会话(GNOME Wayland)的显示环境变量。
     cast_receiver 常驻后台启动，环境里没有 WAYLAND_DISPLAY/DISPLAY，
-    不注入的话 mpv 无法创建视频窗口（只有音频）。"""
+    不注入的话 mpv 无法创建视频窗口（只有音频）。
+    Windows 无此问题，直接继承当前环境。"""
     env = os.environ.copy()
+    if IS_WIN or not os.path.exists('/run/user'):
+        return env
     runtime = env.get('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')
     env.setdefault('XDG_RUNTIME_DIR', runtime)
     # Wayland socket 探测（GNOME 标准 wayland-0）
@@ -507,12 +530,18 @@ def _get_gui_env() -> dict:
 
 
 CURRENT_MPV_PID = None  # 当前投屏播放器 PID（新投屏前先关闭旧的）
+CURRENT_MPV_PROC = None  # 当前投屏播放器 Popen（terminate 后 wait 回收，避免僵尸/句柄泄漏）
 CURRENT_TITLE = ''  # 当前视频标题（用于 OnEpisodeSwitch 推送）
 CURRENT_QN = None  # 当前视频可用画质列表（QnDescription 结构，来自 playurl API）
 CURRENT_URI = ''  # 当前投屏 URL（SetAVTransportURI 传入，DLNA TrackURI/元数据用）
 BILI_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36'
-COOKIE_FILE = os.path.expanduser('~/.config/biliplay/cookies.txt')  # Netscape 格式，无则游客画质
-COOKIE_STATE_FILE = os.path.expanduser('~/.config/biliplay/cookie_state.json')
+# 配置目录：Windows 用 %APPDATA%\biliplay，类 Unix 沿用 ~/.config/biliplay
+if IS_WIN:
+    _CONFIG_DIR = os.path.join(os.environ.get('APPDATA', os.path.expanduser('~')), 'biliplay')
+else:
+    _CONFIG_DIR = os.path.expanduser('~/.config/biliplay')
+COOKIE_FILE = os.path.join(_CONFIG_DIR, 'cookies.txt')  # Netscape 格式，无则游客画质
+COOKIE_STATE_FILE = os.path.join(_CONFIG_DIR, 'cookie_state.json')
 COOKIE_CHECK_INTERVAL = 30 * 24 * 3600  # API 深度检测周期：30 天
 COOKIE_RETRY_INTERVAL = 3600  # 提取失败后重试间隔：1 小时
 COOKIE_NOTIFY_INTERVAL = 6 * 3600  # 失败弹窗限频：6 小时
@@ -571,9 +600,13 @@ def _cookie_api_valid() -> bool:
 
 
 def _notify_bili_relogin():
-    """桌面通知提醒重新登录 B 站"""
+    """桌面通知提醒重新登录 B 站（无 notify-send 的环境写日志兜底）"""
+    notify_send = shutil.which('notify-send')
+    if not notify_send:
+        logger.warning("B站 Cookie 失效，请重新登录 bilibili.com 后重试投屏")
+        return
     try:
-        subprocess.Popen(['notify-send', '-u', 'critical', 'B站投屏 - Cookie 失效',
+        subprocess.Popen([notify_send, '-u', 'critical', 'B站投屏 - Cookie 失效',
                           '无法自动获取 B 站登录状态，请在 Edge 浏览器重新登录 bilibili.com 后重试投屏'],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except Exception as e:
@@ -731,88 +764,159 @@ def get_bili_direct_link(aid, cid):
         return None
 
 
+def _mpv_pids_with_ipc() -> set:
+    """扫描系统中命令行带本系统 mpv IPC 特征的进程 PID"""
+    pids = set()
+    if IS_WIN:
+        try:
+            script = (
+                "Get-CimInstance Win32_Process -Filter \"Name='mpv.exe'\" | "
+                "Where-Object { $_.CommandLine -like '*bilicast-mpv*' } | "
+                "ForEach-Object { $_.ProcessId }"
+            )
+            out = subprocess.run(['powershell', '-NoProfile', '-NonInteractive', '-Command', script],
+                                 capture_output=True, text=True, timeout=10).stdout
+            pids.update(int(x) for x in out.split() if x.isdigit())
+        except Exception:
+            pass
+    else:
+        try:
+            # 精确匹配进程名为 mpv 的（避免 -f 模式误匹配命令行含字面量的 shell）
+            out = subprocess.run(['pgrep', '-x', 'mpv'],
+                                 capture_output=True, text=True, timeout=3).stdout
+            for line in out.split():
+                pid = line.strip()
+                if not pid.isdigit():
+                    continue
+                try:
+                    with open(f'/proc/{pid}/cmdline', 'rb') as f:
+                        cmd = f.read().decode(errors='ignore')
+                    # 只关闭带本系统投屏 socket 特征的 mpv（手动开的 mpv 不受影响）
+                    if MPV_SOCK in cmd:
+                        pids.add(int(pid))
+                except Exception:
+                    pass
+        except Exception:
+            pass
+    return pids
+
+
 def _close_old_players():
     """关闭所有投屏 mpv（含服务重启后遗留的孤儿进程）。
 
-    用 --input-ipc-server=/tmp/bilicast-mpv.sock 特征识别——只有本系统
-    启动的投屏播放器带这个参数，用户手动开的 mpv 不受影响。
+    用 IPC 端点(bilicast-mpv)特征识别——只有本系统启动的投屏播放器带这个参数，
+    用户手动开的 mpv 不受影响。
     修复：服务重启后 CURRENT_MPV_PID 归零，旧服务启动的 mpv 变孤儿，
     按 PID 关闭失效；特征扫描能兜底清理。"""
-    global CURRENT_MPV_PID
-    pids = set()
-    if CURRENT_MPV_PID:
-        pids.add(CURRENT_MPV_PID)
-        CURRENT_MPV_PID = None
-    try:
-        # 精确匹配进程名为 mpv 的（避免 -f 模式误匹配命令行含字面量的 shell）
-        out = subprocess.run(['pgrep', '-x', 'mpv'],
-                             capture_output=True, text=True, timeout=3).stdout
-        for line in out.split():
-            pid = line.strip()
-            if not pid.isdigit():
-                continue
+    global CURRENT_MPV_PID, CURRENT_MPV_PROC
+    # 1) 本进程启动的播放器：持有 Popen 句柄 → terminate 后 wait 回收
+    #    POSIX 回收僵尸必须 wait；Windows 无僵尸概念，wait 用于释放进程句柄
+    proc, CURRENT_MPV_PROC = CURRENT_MPV_PROC, None
+    CURRENT_MPV_PID = None
+    if proc is not None:
+        try:
+            proc.terminate()  # POSIX=SIGTERM，Windows=TerminateProcess
+            proc.wait(timeout=5)
+            logger.info(f"  已关闭旧播放器 PID={proc.pid}")
+        except Exception:
             try:
-                with open(f'/proc/{pid}/cmdline', 'rb') as f:
-                    cmd = f.read().decode(errors='ignore')
-                # 只关闭带本系统投屏 socket 特征的 mpv（手动开的 mpv 不受影响）
-                if MPV_SOCK in cmd:
-                    pids.add(int(pid))
+                proc.kill()
+                proc.wait(timeout=5)
             except Exception:
                 pass
-    except Exception:
-        pass
-    for pid in pids:
+    # 2) 扫描残留孤儿 mpv（服务重启后 PID 记录丢失，没有 Popen 句柄可 wait）
+    for pid in _mpv_pids_with_ipc():
+        if proc is not None and pid == proc.pid:
+            continue
         try:
             os.kill(pid, signal.SIGTERM)
             logger.info(f"  已关闭旧播放器 PID={pid}")
-        except ProcessLookupError:
-            pass
-        # 回收子进程僵尸（mpv 退出后父进程不 wait 会残留 <defunct>）
-        try:
-            os.waitpid(pid, os.WNOHANG)
-        except (ChildProcessError, ProcessLookupError):
-            pass
+        except OSError:
+            continue
+        # POSIX 下若是本进程的子进程则必须 waitpid 回收；非子进程抛 ECHILD 忽略
+        # （Windows 没有 WNOHANG，且进程句柄由系统/Popen 管理，无需此步）
+        if not IS_WIN:
+            try:
+                os.waitpid(pid, os.WNOHANG)
+            except OSError:
+                pass
+
+
+def _find_biliplay():
+    """定位 biliplay 脚本（Linux 常规安装位置或 PATH）"""
+    for path in (os.path.expanduser('~/.local/bin/biliplay'),
+                 os.path.expanduser('~/bin/biliplay')):
+        if os.path.isfile(path):
+            return path
+    return shutil.which('biliplay')
+
+
+def _find_mpv():
+    """定位 mpv 可执行文件：优先 PATH，其次 Windows 常见安装目录"""
+    exe = shutil.which('mpv')
+    if exe:
+        return exe
+    if IS_WIN:
+        for path in (r'C:\Program Files\MPV Player\mpv.exe',
+                     r'C:\Program Files\mpv\mpv.exe',
+                     r'C:\Program Files (x86)\mpv\mpv.exe'):
+            if os.path.isfile(path):
+                return path
+    return None
 
 
 def launch_biliplay(aid='', cid='', epid=''):
-    global CURRENT_MPV_PID
-    biliplay = os.path.expanduser("~/.local/bin/biliplay")
+    global CURRENT_MPV_PID, CURRENT_MPV_PROC
     url = f"https://www.bilibili.com/video/av{aid}"
     logger.info(f"🎬 启动播放: {url}")
-    # 1. 关闭旧的投屏播放器（PID 记录 + socket 特征双保险，避免多个 mpv 同时播放/窗口堆积）
-    _close_old_players()
-    # 2. 清理旧的 mpv IPC socket（mpv 不会自己删）
+    # 1. 关闭旧的投屏播放器（PID 记录 + IPC 特征双保险，避免多个 mpv 同时播放/窗口堆积）
+    #    清理属于尽力而为，失败也不能挡住新一集的播放
     try:
-        os.remove(MPV_SOCK)
-    except FileNotFoundError:
-        pass
+        _close_old_players()
+    except Exception as e:
+        logger.error(f"清理旧播放器失败（继续启动新播放器）: {e}")
+    # 2. 清理旧的 mpv IPC 端点（Windows 命名管道随进程消失，无需清理）
+    if not IS_WIN:
+        try:
+            os.remove(MPV_SOCK)
+        except FileNotFoundError:
+            pass
     # 3. 启动新 mpv：全屏 + IPC 控制；播完自动退出(mpv 默认)
     #    优先直链方案（~0.3s 解析，起播快），失败回退 biliplay/yt-dlp 路径
+    mpv = _find_mpv() or 'mpv'
     link = get_bili_direct_link(aid, cid)
     if link:
         vurl, aurl = link
         logger.info("  使用 B 站 API 直链（快速起播）")
-        p = subprocess.Popen(['mpv', '--force-window=yes', '--fs',
-                              f'--input-ipc-server={MPV_SOCK}',
-                              '--title=Bilibili',
-                              # B 站 CDN 防盗链：必须带浏览器 UA + Referer，否则 403
-                              f'--http-header-fields=User-Agent:{BILI_UA}',
-                              '--http-header-fields=Referer:https://www.bilibili.com/',
-                              # 抗音频卡顿：dash 分离流的音频是独立 CDN 流，
-                              # 网络抖动会断音。大缓存 + cache-pause（缓存不足时暂停等缓冲，
-                              # 而不是断音）+ 高音频缓冲 + 300s 预读。
-                              '--audio-buffer=8', '--demuxer-max-bytes=256MiB',
-                              '--demuxer-max-back-bytes=64MiB',
-                              '--demuxer-readahead-secs=300', '--cache-pause=yes',
-                              vurl, f'--audio-file={aurl}'],
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                             env=_get_gui_env())
+        cmd = [mpv, '--force-window=yes', '--fs',
+               f'--input-ipc-server={MPV_SOCK}',
+               '--title=Bilibili',
+               # B 站 CDN 防盗链：必须带浏览器 UA + Referer，否则 403
+               f'--http-header-fields=User-Agent:{BILI_UA}',
+               '--http-header-fields=Referer:https://www.bilibili.com/',
+               # 抗音频卡顿：dash 分离流的音频是独立 CDN 流，
+               # 网络抖动会断音。大缓存 + cache-pause（缓存不足时暂停等缓冲，
+               # 而不是断音）+ 高音频缓冲 + 300s 预读。
+               '--audio-buffer=8', '--demuxer-max-bytes=256MiB',
+               '--demuxer-max-back-bytes=64MiB',
+               '--demuxer-readahead-secs=300', '--cache-pause=yes',
+               vurl, f'--audio-file={aurl}']
     else:
-        logger.info("  直链失败，回退 yt-dlp 路径")
-        p = subprocess.Popen([biliplay, url, '--', '--fs', f'--input-ipc-server={MPV_SOCK}'],
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        biliplay = _find_biliplay()
+        if biliplay:
+            logger.info("  直链失败，回退 biliplay/yt-dlp 路径")
+            cmd = [biliplay, url, '--', '--fs', f'--input-ipc-server={MPV_SOCK}']
+        else:
+            logger.info("  直链失败且未找到 biliplay，改用 mpv 直接打开页面（需 PATH 中有 yt-dlp）")
+            cmd = [mpv, '--fs', f'--input-ipc-server={MPV_SOCK}', url]
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              env=_get_gui_env())
+    except OSError as e:
+        logger.error(f"启动播放器失败（请确认已安装 mpv 并加入 PATH，找不到可执行文件: {cmd[0]}）: {e}")
+        return
     CURRENT_MPV_PID = p.pid
+    CURRENT_MPV_PROC = p
     logger.info(f"  播放器 PID={p.pid}（全屏 + IPC 控制）")
 
 # ─── DLNA HTTP 服务 ────────────────────────────
@@ -1013,10 +1117,11 @@ def handle_soap_action(body: str) -> str:
                     nva_ext = parsed.get('nva_ext', [''])[0]
                     info = json.loads(nva_ext).get('content', {})
                     aid, cid = info.get('aid', ''), info.get('cid', '')
-                    logger.info(f"  ✅ nva_ext: aid={aid}, cid={cid}")
-                    launch_biliplay(aid, cid)
                 except Exception as e:
                     logger.error(f"nva_ext 解析失败: {e}")
+                else:
+                    logger.info(f"  ✅ nva_ext: aid={aid}, cid={cid}")
+                    launch_biliplay(aid, cid)
             return soap_response(f'<u:SetAVTransportURIResponse xmlns:u="{AV}"/>')
 
         # GetPositionInfo — 进度查询（iPad 面板每秒轮询）
@@ -1122,6 +1227,11 @@ for _svc in _scpd_root.findall('service'):
 
 # ─── 启动 ──────────────────────────────────────
 def main():
+    # 播放器依赖检查：没有 mpv 时投屏能收到但无法播放，提前给出明确提示
+    if not _find_mpv():
+        logger.warning("未在 PATH 中找到 mpv，投屏将无法播放。"
+                       + ("Windows 可执行: winget install shinchiro.mpv"
+                          if IS_WIN else "请用系统包管理器安装 mpv"))
     # 启动 SSDP 响应 + 主动 NOTIFY 广播
     threading.Thread(target=ssdp_responder, daemon=True).start()
     threading.Thread(target=ssdp_notify_loop, daemon=True).start()
