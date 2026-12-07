@@ -5,7 +5,7 @@ BiliCast Receiver — B站 NVA 投屏接收器
 
 架构: SSDP (UDP多播) + DLNA HTTP + NVA TCP 长连接
 """
-import os, re, sys, json, time, struct, socket, shutil, tempfile, logging, threading, subprocess, urllib.parse, urllib.request, email.utils, signal
+import os, re, sys, json, time, struct, socket, shutil, tempfile, uuid, logging, threading, subprocess, urllib.parse, urllib.request, email.utils, signal
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
 from xml.etree import ElementTree as ET
@@ -23,6 +23,11 @@ UUID = "bilicast-sniffer-v2"
 FRIENDLY_NAME = "我的小电视"
 APP_KEY, APP_SEC = '4ebafd7c4951b366', '8cb98205e9b2ad3669aad0fce12a4c13'
 SERVER_HEADER = f"{'Windows' if sys.platform.startswith('win') else 'Linux'} UPnP/1.0 BiliCast/1.0"
+# ConnectionManager.GetProtocolInfo 上报的可接收格式
+PROTOCOL_SINK = ','.join(f'http-get:*:{t}:*' for t in [
+    'video/mp4', 'video/x-flv', 'video/x-matroska',
+    'application/vnd.apple.mpegurl', 'application/x-mpegURL',
+    'audio/mpeg', 'audio/mp4', '*'])
 
 # ─── NVA 协议常量（参考 Macast nirvana 实现）──────────────────
 # 帧头: 1字节标记 + 1字节类型 + 4字节counter(大端)
@@ -128,6 +133,26 @@ def mpv_get_prop(prop):
     """从 mpv IPC 读属性；失败返回 None"""
     reply = _mpv_ipc({"command": ["get_property", prop]})
     return reply.get('data') if isinstance(reply, dict) else None
+
+
+def _get_mpv_volume() -> int:
+    """当前 mpv 音量（0-100）；播放器不存在时返回 100（避免手机音量条显示 0）"""
+    try:
+        return max(0, min(100, int(round(float(mpv_get_prop('volume'))))))
+    except (TypeError, ValueError):
+        return 100
+
+
+def _set_mpv_volume(vol: int):
+    """设置 mpv 音量（0-100）"""
+    vol = max(0, min(100, int(vol)))
+    mpv_control('set', 'volume', str(vol))
+
+
+def _mpv_running() -> bool:
+    """当前投屏播放器进程是否还活着"""
+    proc = CURRENT_MPV_PROC
+    return proc is not None and proc.poll() is None
 
 
 def _broadcast_play_start(aid, cid, epid=0):
@@ -301,8 +326,15 @@ def handle_nva_cmd(sock, method, counter, params):
             launch_biliplay(aid, cid)
             _broadcast_play_start(aid, cid, 0)
     elif method == 'GetVolume':
-        send_nva_res(sock, counter, {'volume': 50})
+        send_nva_res(sock, counter, {'volume': _get_mpv_volume()})
         return
+    elif method == 'SetVolume':
+        vol = (params or {}).get('volume')
+        if vol is not None:
+            try:
+                _set_mpv_volume(int(float(vol)))
+            except (TypeError, ValueError):
+                pass
     elif method == 'Pause':
         mpv_control('set', 'pause', 'yes')
     elif method == 'Resume':
@@ -416,8 +448,11 @@ SSDP_SERVICE_TYPES = [
 # SSDP NOTIFY 宣告的 NT/USN 条目
 SSDP_NT_LIST = [
     (f"uuid:{UUID}", f"uuid:{UUID}"),                    # 根设备
+    ("upnp:rootdevice", f"uuid:{UUID}::upnp:rootdevice"),     # 根设备搜索目标
     (SSDP_DEVICE_TYPE, f"uuid:{UUID}::{SSDP_DEVICE_TYPE}"),  # 设备类型
 ] + [(st, f"uuid:{UUID}::{st}") for st in SSDP_SERVICE_TYPES]  # 各服务类型
+# M-SEARCH 可应答的 ST（大小写不敏感）
+SSDP_SEARCH_TARGETS = {nt.lower(): nt for nt, _ in SSDP_NT_LIST}
 
 
 def _ssdp_date() -> str:
@@ -448,27 +483,56 @@ def _create_ssdp_socket() -> socket.socket:
     return sock
 
 
-def ssdp_notify_loop():
-    """周期性发送 ssdp:alive 宣告 (每 30 秒)"""
+def _ssdp_send_socket() -> socket.socket:
+    """创建用于发送 NOTIFY 的 UDP socket（指定出口网卡，避免多网卡走错接口）"""
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
     sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 4)
+    try:
+        sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(LOCAL_IP))
+    except OSError:
+        pass
+    return sock
+
+
+def ssdp_notify(sock: socket.socket, nts: str, with_location: bool = True):
+    """发送一轮 ssdp:alive / ssdp:byebye 宣告"""
+    for nt, usn in SSDP_NT_LIST:
+        msg = (
+            "NOTIFY * HTTP/1.1\r\n"
+            f"HOST: {SSDP_MULTICAST}:{SSDP_PORT}\r\n"
+            "CACHE-CONTROL: max-age=1800\r\n"
+            + (f"LOCATION: http://{LOCAL_IP}:{LISTEN_PORT}/description.xml\r\n" if with_location else "")
+            + f"NT: {nt}\r\n"
+            f"NTS: {nts}\r\n"
+            f"SERVER: {SERVER_HEADER}\r\n"
+            f"USN: {usn}\r\n"
+            f"DATE: {_ssdp_date()}\r\n\r\n"
+        )
+        try:
+            sock.sendto(msg.encode(), (SSDP_MULTICAST, SSDP_PORT))
+        except OSError:
+            pass
+
+
+def ssdp_notify_loop():
+    """周期性发送 ssdp:alive 宣告 (每 30 秒)"""
+    sock = _ssdp_send_socket()
     logger.info(f"SSDP NOTIFY 广播已启动 (周期 30s, {len(SSDP_NT_LIST)} 条)")
 
     while True:
-        for nt, usn in SSDP_NT_LIST:
-            msg = (
-                "NOTIFY * HTTP/1.1\r\n"
-                f"HOST: {SSDP_MULTICAST}:{SSDP_PORT}\r\n"
-                "CACHE-CONTROL: max-age=1800\r\n"
-                f"LOCATION: http://{LOCAL_IP}:{LISTEN_PORT}/description.xml\r\n"
-                f"NT: {nt}\r\n"
-                "NTS: ssdp:alive\r\n"
-                f"SERVER: {SERVER_HEADER}\r\n"
-                f"USN: {usn}\r\n"
-                f"DATE: {_ssdp_date()}\r\n\r\n"
-            )
-            sock.sendto(msg.encode(), (SSDP_MULTICAST, SSDP_PORT))
+        ssdp_notify(sock, "ssdp:alive")
         time.sleep(30)
+
+
+def ssdp_byebye():
+    """退出时发 ssdp:byebye，避免手机投屏列表残留设备"""
+    try:
+        sock = _ssdp_send_socket()
+        ssdp_notify(sock, "ssdp:byebye", with_location=False)
+        sock.close()
+        logger.info("已发送 ssdp:byebye")
+    except Exception as e:
+        logger.error(f"ssdp:byebye 发送失败: {e}")
 
 
 def ssdp_responder():
@@ -486,24 +550,37 @@ def ssdp_responder():
             man = re.search(r'(?m)^MAN:\s*"(.+)"', data_str, re.IGNORECASE)
             man_value = man.group(1).strip() if man else ''
 
-            if 'M-SEARCH' in data_str and man_value == 'ssdp:discover':
-                logger.info(f"SSDP M-SEARCH from {addr[0]}, ST={st_value[:80]}")
-                usn = f"uuid:{UUID}"
-                if st_value.startswith('urn:'):
-                    usn += f"::{st_value}"
+            if 'M-SEARCH' not in data_str or man_value != 'ssdp:discover':
+                continue
+
+            # 只应答自己支持的搜索目标；ssdp:all 按规范逐目标回复
+            if st_value.lower() == 'ssdp:all':
+                targets = [nt for nt, _ in SSDP_NT_LIST]
+            else:
+                matched = SSDP_SEARCH_TARGETS.get(st_value.lower())
+                if not matched:
+                    continue
+                targets = [matched]
+            logger.info(f"SSDP M-SEARCH from {addr[0]}, ST={st_value[:80]}")
+
+            for target in targets:
+                usn = f"uuid:{UUID}" if target.lower() == f"uuid:{UUID}".lower() else f"uuid:{UUID}::{target}"
                 response = (
                     "HTTP/1.1 200 OK\r\n"
                     f"CACHE-CONTROL: max-age=1800\r\n"
                     f"DATE: {_ssdp_date()}\r\n"
                     "EXT:\r\n"
                     f"LOCATION: http://{LOCAL_IP}:{LISTEN_PORT}/description.xml\r\n"
-                    "SERVER: " + SERVER_HEADER + "\r\n"
-                    f"ST: {st_value}\r\n"
+                    f"SERVER: {SERVER_HEADER}\r\n"
+                    f"ST: {target}\r\n"
                     f"USN: {usn}\r\n"
                     "Content-Length: 0\r\n\r\n"
                 )
                 sock.sendto(response.encode(), addr)
         except Exception as e:
+            # Windows 上 UDP 对端关闭后继续收/发会报 WSAECONNRESET(10054)，忽略
+            if getattr(e, 'winerror', None) == 10054:
+                continue
             logger.error(f"SSDP error: {e}")
 
 def _get_gui_env() -> dict:
@@ -959,7 +1036,11 @@ class DLNAHandler(BaseHTTPRequestHandler):
         logger.info(f"POST {self.path} (len={content_len})")
         
         if '/action' in self.path:
-            response = handle_soap_action(body.decode())
+            # /AVTransport/action、/RenderingControl/action、/ConnectionManager/action
+            service = self.path.strip('/').split('/')[0]
+            if service not in ('AVTransport', 'RenderingControl', 'ConnectionManager'):
+                service = 'AVTransport'
+            response = handle_soap_action(body.decode(), service)
             self.send_response(200)
             self.send_header('Content-Type', 'text/xml; charset="utf-8"')
             self.send_header('EXT', '')
@@ -967,6 +1048,20 @@ class DLNAHandler(BaseHTTPRequestHandler):
             self.wfile.write(response.encode())
         else:
             self.send_response(404); self.end_headers()
+
+    # ─── UPnP 事件订阅（接受订阅但不推送 LastChange，客户端轮询即可）───
+    def do_SUBSCRIBE(self):
+        sid = self.headers.get('SID') or f'uuid:{uuid.uuid4()}'
+        self.send_response(200)
+        self.send_header('SID', sid)
+        self.send_header('TIMEOUT', self.headers.get('TIMEOUT', 'Second-1800'))
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+
+    def do_UNSUBSCRIBE(self):
+        self.send_response(200)
+        self.send_header('Content-Length', '0')
+        self.end_headers()
     
     # ─── NVA SETUP 拦截 ─────────────────────
     def handle_one_request(self):
@@ -1088,16 +1183,17 @@ def _parse_dlna_time(t: str) -> int:
         return 0
 
 
-def handle_soap_action(body: str) -> str:
+def handle_soap_action(body: str, service: str = 'AVTransport') -> str:
     try:
         root = ET.fromstring(body)
         soap_body = root.find('.//{http://schemas.xmlsoap.org/soap/envelope/}Body')
         if soap_body is None: return soap_response("")
         action_elem = list(soap_body)[0]
         action_name = action_elem.tag.split('}')[1]
-        logger.info(f"SOAP: {action_name}")
+        logger.info(f"SOAP[{service}]: {action_name}")
 
-        AV = 'urn:schemas-upnp-org:service:AVTransport:1'
+        # 响应必须使用请求所属服务的命名空间
+        NS = f'urn:schemas-upnp-org:service:{service}:1'
 
         def arg(name):
             for child in action_elem:
@@ -1122,7 +1218,7 @@ def handle_soap_action(body: str) -> str:
                 else:
                     logger.info(f"  ✅ nva_ext: aid={aid}, cid={cid}")
                     launch_biliplay(aid, cid)
-            return soap_response(f'<u:SetAVTransportURIResponse xmlns:u="{AV}"/>')
+            return soap_response(f'<u:SetAVTransportURIResponse xmlns:u="{NS}"/>')
 
         # GetPositionInfo — 进度查询（iPad 面板每秒轮询）
         elif action_name == 'GetPositionInfo':
@@ -1132,7 +1228,7 @@ def handle_soap_action(body: str) -> str:
             dur_s = float(duration) if duration else 0.0
             from xml.sax.saxutils import escape
             meta = escape(_didl_metadata())
-            return soap_response(f"""<u:GetPositionInfoResponse xmlns:u="{AV}">
+            return soap_response(f"""<u:GetPositionInfoResponse xmlns:u="{NS}">
               <Track>1</Track>
               <TrackDuration>{_fmt_time(dur_s)}</TrackDuration>
               <TrackMetaData>{meta}</TrackMetaData>
@@ -1147,13 +1243,18 @@ def handle_soap_action(body: str) -> str:
         elif action_name == 'GetTransportInfo':
             paused = mpv_get_prop('pause')
             pos = mpv_get_prop('time-pos')
-            if paused is None:
-                state = 'NO_MEDIA_PRESENT'
+            buffering = mpv_get_prop('paused-for-cache')
+            if not _mpv_running():
+                # 播放器已退出：有投屏记录报 STOPPED，否则无媒体
+                state = 'STOPPED' if (CURRENT_URI or CURRENT_MPV_PID) else 'NO_MEDIA_PRESENT'
             elif paused:
                 state = 'PAUSED_PLAYBACK'
+            elif pos is None or buffering:
+                # 已启动但还没拿到时长/正在缓冲 → 过渡态（手机端显示加载动画）
+                state = 'TRANSITIONING'
             else:
-                state = 'PLAYING' if pos is not None else 'STOPPED'
-            return soap_response(f"""<u:GetTransportInfoResponse xmlns:u="{AV}">
+                state = 'PLAYING'
+            return soap_response(f"""<u:GetTransportInfoResponse xmlns:u="{NS}">
               <CurrentTransportState>{state}</CurrentTransportState>
               <CurrentTransportStatus>OK</CurrentTransportStatus>
               <CurrentSpeed>1</CurrentSpeed>
@@ -1165,8 +1266,8 @@ def handle_soap_action(body: str) -> str:
             dur_s = float(duration) if duration else 0.0
             from xml.sax.saxutils import escape
             meta = escape(_didl_metadata())
-            return soap_response(f"""<u:GetMediaInfoResponse xmlns:u="{AV}">
-              <NrTracks>1</NrTracks>
+            return soap_response(f"""<u:GetMediaInfoResponse xmlns:u="{NS}">
+              <NrTracks>{1 if _mpv_running() else 0}</NrTracks>
               <MediaDuration>{_fmt_time(dur_s)}</MediaDuration>
               <CurrentURI>{escape(CURRENT_URI)}</CurrentURI>
               <CurrentURIMetaData>{meta}</CurrentURIMetaData>
@@ -1177,22 +1278,73 @@ def handle_soap_action(body: str) -> str:
               <WriteStatus>NOT_IMPLEMENTED</WriteStatus>
             </u:GetMediaInfoResponse>""")
 
+        # ─── 能力/连接查询 ─────────────────────
+        elif action_name == 'GetTransportSettings':
+            return soap_response(f"""<u:GetTransportSettingsResponse xmlns:u="{NS}">
+              <PlayMode>NORMAL</PlayMode>
+              <RecQualityMode>NOT_IMPLEMENTED</RecQualityMode>
+            </u:GetTransportSettingsResponse>""")
+        elif action_name == 'GetDeviceCapabilities':
+            return soap_response(f"""<u:GetDeviceCapabilitiesResponse xmlns:u="{NS}">
+              <PlayMedia>NETWORK</PlayMedia>
+              <RecMedia>NOT_IMPLEMENTED</RecMedia>
+              <RecQualityModes>NOT_IMPLEMENTED</RecQualityModes>
+            </u:GetDeviceCapabilitiesResponse>""")
+        elif action_name == 'GetCurrentTransportActions':
+            return soap_response(f"""<u:GetCurrentTransportActionsResponse xmlns:u="{NS}">
+              <Actions>Play,Pause,Stop,Seek</Actions>
+            </u:GetCurrentTransportActionsResponse>""")
+        elif action_name == 'GetProtocolInfo':
+            return soap_response(f"""<u:GetProtocolInfoResponse xmlns:u="{NS}">
+              <Source></Source><Sink>{PROTOCOL_SINK}</Sink>
+            </u:GetProtocolInfoResponse>""")
+        elif action_name == 'GetCurrentConnectionIDs':
+            return soap_response(f"""<u:GetCurrentConnectionIDsResponse xmlns:u="{NS}">
+              <ConnectionIDs>0</ConnectionIDs>
+            </u:GetCurrentConnectionIDsResponse>""")
+        elif action_name == 'GetCurrentConnectionInfo':
+            return soap_response(f"""<u:GetCurrentConnectionInfoResponse xmlns:u="{NS}">
+              <RcsID>0</RcsID><AVTransportID>0</AVTransportID>
+              <ProtocolInfo></ProtocolInfo><PeerConnectionManager></PeerConnectionManager>
+              <PeerConnectionID>-1</PeerConnectionID><Direction>Input</Direction><Status>OK</Status>
+            </u:GetCurrentConnectionInfoResponse>""")
+
+        # ─── 音量 / 静音（RenderingControl，映射 mpv）───
+        elif action_name == 'GetVolume':
+            return soap_response(f"""<u:GetVolumeResponse xmlns:u="{NS}">
+              <CurrentVolume>{_get_mpv_volume()}</CurrentVolume>
+            </u:GetVolumeResponse>""")
+        elif action_name == 'SetVolume':
+            try:
+                _set_mpv_volume(int(float(arg('DesiredVolume'))))
+            except (TypeError, ValueError):
+                pass
+            return soap_response(f'<u:SetVolumeResponse xmlns:u="{NS}"/>')
+        elif action_name == 'GetMute':
+            return soap_response(f"""<u:GetMuteResponse xmlns:u="{NS}">
+              <CurrentMute>{1 if mpv_get_prop('mute') else 0}</CurrentMute>
+            </u:GetMuteResponse>""")
+        elif action_name == 'SetMute':
+            mute = arg('DesiredMute').lower() in ('1', 'true', 'yes')
+            mpv_control('set', 'mute', 'yes' if mute else 'no')
+            return soap_response(f'<u:SetMuteResponse xmlns:u="{NS}"/>')
+
         # Play / Pause / Stop / Seek — 控制命令（映射 mpv）
         elif action_name == 'Play':
             mpv_control('set', 'pause', 'no')
-            return soap_response(f'<u:PlayResponse xmlns:u="{AV}"/>')
+            return soap_response(f'<u:PlayResponse xmlns:u="{NS}"/>')
         elif action_name == 'Pause':
             mpv_control('set', 'pause', 'yes')
-            return soap_response(f'<u:PauseResponse xmlns:u="{AV}"/>')
+            return soap_response(f'<u:PauseResponse xmlns:u="{NS}"/>')
         elif action_name == 'Stop':
             mpv_control('quit')
-            return soap_response(f'<u:StopResponse xmlns:u="{AV}"/>')
+            return soap_response(f'<u:StopResponse xmlns:u="{NS}"/>')
         elif action_name == 'Seek':
             target = arg('Target')
             ts = _parse_dlna_time(target)
             logger.info(f"  Seek: {target} -> {ts}s")
             mpv_control('seek', ts, 'absolute')
-            return soap_response(f'<u:SeekResponse xmlns:u="{AV}"/>')
+            return soap_response(f'<u:SeekResponse xmlns:u="{NS}"/>')
 
         # GetAppInfo — NVA 协议握手（保留，兼容走 NVA 通道的客户端）
         elif action_name == 'GetAppInfo':
@@ -1249,6 +1401,7 @@ def main():
         server.serve_forever()
     except KeyboardInterrupt:
         logger.info("退出")
+        ssdp_byebye()
         server.shutdown()
 
 if __name__ == '__main__':
